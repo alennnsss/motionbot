@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import re
 import shutil
@@ -149,6 +150,8 @@ def render(s: Session) -> tuple[str, InlineKeyboardMarkup]:
         question, answers = s.quiz[0][1], s.quiz[0][2]
         buttons = [b(text=label, callback_data=f"ans:{i}") for i, (label, _) in enumerate(answers)]
         rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+        if s.quiz[0][0] == "music_track":
+            rows.insert(0, [b(text="🎧 Сначала послушать треки", callback_data="listen_music")])
         rows.append([b(text="Пропустить ➡️", callback_data="ans:skip")])
         return question, InlineKeyboardMarkup(inline_keyboard=rows)
     return MENU_TEXT, main_menu(s.options)
@@ -408,6 +411,70 @@ async def on_color_back(call: CallbackQuery):
     s.quiz.insert(0, questions_for("subtitles")[0])
     await show(call, s)
     await call.answer()
+
+
+# ---------- Прослушивание музыки перед выбором ----------
+
+MUSIC_PREVIEWS = PREVIEWS_DIR / "music"
+AUDIO_IDS_FILE = MUSIC_PREVIEWS / "file_ids.json"
+
+
+def music_preview(track: Path) -> Path:
+    """Отрывок трека на 20 секунд (делается один раз и хранится в previews/music)."""
+    MUSIC_PREVIEWS.mkdir(parents=True, exist_ok=True)
+    out = MUSIC_PREVIEWS / f"{track.stem}.mp3"
+    if not out.exists() or out.stat().st_mtime < track.stat().st_mtime:
+        editor.run([editor.FFMPEG, "-y", "-i", str(track), "-t", "20", "-af", "afade=t=out:st=18:d=2",
+                    "-b:a", "128k", str(out)])
+    return out
+
+
+def load_audio_ids() -> dict:
+    try:
+        return json.loads(AUDIO_IDS_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+@dp.callback_query(F.data == "listen_music")
+async def on_listen_music(call: CallbackQuery):
+    s = get_session(call)
+    if not s:
+        await call.answer()
+        return
+    await call.answer("Присылаю треки...")
+    ids = load_audio_ids()  # file_id уже загруженных отрывков: второй раз Telegram не грузит файл заново
+    for i, track in enumerate(editor.music_tracks()):
+        key = f"{track.name}:{int(track.stat().st_mtime)}"
+        kb = InlineKeyboardMarkup(inline_keyboard=[[b(text=f"✅ Выбрать «{track.stem.split(' ', 1)[-1]}»",
+                                                      callback_data=f"pick_track:{i}")]])
+        audio = ids.get(key)
+        if not audio:
+            audio = FSInputFile(await asyncio.to_thread(music_preview, track))
+        msg = await bot.send_audio(s.chat_id, audio, title=track.stem, performer="MotionBot", reply_markup=kb)
+        ids[key] = msg.audio.file_id
+    AUDIO_IDS_FILE.write_text(json.dumps(ids, ensure_ascii=False))
+    await bot.send_message(s.chat_id, "Послушай и нажми «✅ Выбрать» под понравившимся треком.")
+
+
+@dp.callback_query(F.data.startswith("pick_track:"))
+async def on_pick_track(call: CallbackQuery):
+    s = get_session(call)
+    tracks = editor.music_tracks()
+    i = int(call.data.split(":", 1)[1])
+    if not s or i >= len(tracks):
+        await call.answer("Сначала отправь видео", show_alert=True)
+        return
+    s.options.music, s.options.music_track = True, tracks[i].name
+    s.awaiting_music = False
+    if s.quiz and s.quiz[0][0] == "music_track":
+        s.quiz.pop(0)
+    await call.answer("Выбрано ✅")
+    if s.has_result and not s.quiz:
+        await bot.send_message(s.chat_id, f"🎵 Ставлю «{tracks[i].stem}», перемонтирую...")
+        await start_job(s)
+        return
+    await send_screen(s, prefix=f"🎵 Выбрана музыка: {tracks[i].stem}\n\n")
 
 
 @dp.callback_query(F.data == "music_back")
