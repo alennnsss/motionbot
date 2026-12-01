@@ -8,14 +8,17 @@
 import re
 
 import editor
+import styles
 from editor import EditOptions
 
 SIZES = list(editor.SUB_SIZES)  # S, M, L, XL
 VOLUMES = ["low", "mid", "high"]
 
 SUB_WORDS = r"(субтитр|текст|шрифт|букв|надпис)"
-COLOR_WORDS = [("бел", "white"), ("ж[её]лт", "yellow"), ("зел[её]н", "green"), ("голуб", "cyan"), ("син", "cyan"),
-               ("розов", "pink"), ("красн", "red")]
+COLOR_WORDS = [("бел", "white"), ("ж[её]лт", "yellow"), ("золот", "gold"), ("оранж", "orange"), ("красн", "red"),
+               ("малин", "crimson"), ("розов", "pink"), ("сирен", "lilac"), ("фиолет", "purple"), ("син", "blue"),
+               ("голуб", "cyan"), ("бирюз", "turquoise"), ("зел[её]н", "green"), ("лайм", "lime"), ("салат", "lime"),
+               ("беж", "beige"), ("ч[её]рн", "black")]
 REMOVE = r"(убери|убрать|без|удали|выключи|отключи|не нужн)"
 NUM = r"(\d+(?:[.,]\d+)?)"
 
@@ -23,6 +26,7 @@ HELP = (
     "Напиши, что поменять, обычными словами. Например:\n"
     "• субтитры больше / меньше\n"
     "• субтитры жёлтые, сверху, на плашке, капсом\n"
+    "• шрифт 3 / шрифт Lobster / цвет субтитров #FF8800\n"
     "• по одному слову\n"
     "• замени привет на сәлем (исправить слово в субтитрах)\n"
     "• убери музыку / другую музыку / музыку тише\n"
@@ -78,12 +82,27 @@ def apply_edits(text: str, o: EditOptions) -> list[str]:
                 o.sub_size = _step(SIZES, o.sub_size, -1)
                 o.subtitles = True
                 done.append("субтитры мельче")
-            for pattern, color in COLOR_WORDS:
-                if re.search(pattern, t):
-                    o.sub_color = color
-                    o.subtitles = True
-                    done.append(f"цвет субтитров: {color}")
-                    break
+            hex_color = re.search(r"#?\b([0-9a-f]{6})\b", t)
+            if hex_color:
+                o.sub_color = "#" + hex_color.group(1).upper()
+                done.append(f"цвет субтитров: {o.sub_color}")
+            else:
+                for pattern, color in COLOR_WORDS:
+                    if re.search(pattern, t) and not re.search(r"ч[её]рно-бел", t):
+                        o.sub_color = color
+                        o.subtitles = True
+                        done.append(f"цвет субтитров: {color}")
+                        break
+            m = re.search(r"шрифт\w*\s+(?:номер\s+)?(\d+)", t)
+            if m and 1 <= int(m.group(1)) <= len(styles.FONTS):
+                o.sub_font = styles.FONTS[int(m.group(1)) - 1][0]
+                done.append(f"шрифт: {o.sub_font}")
+            else:
+                for title, _, _ in styles.FONTS:
+                    if title.lower() in t:
+                        o.sub_font = title
+                        done.append(f"шрифт: {title}")
+                        break
             if re.search(r"(вверх|сверху|наверх)", t):
                 o.sub_pos = "top"
                 done.append("субтитры сверху")

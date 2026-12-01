@@ -3,13 +3,17 @@
 import hashlib
 import json
 import logging
+import os
 import random
 import re
 import subprocess
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from config import FFMPEG, FFPROBE, MUSIC_DIR, WHISPER_MODEL
+import ai
+import photos as photo_search
+import styles
+from config import FFMPEG, FFPROBE, FONTS_DIR, MUSIC_DIR, WHISPER_MODEL
 
 log = logging.getLogger("motionbot.editor")
 
@@ -19,8 +23,7 @@ ASPECTS = ["9:16", "1:1", "4:5", "orig"]
 LENGTHS = [0, 60, 30, 15]  # 0 = не обрезать
 
 # Субтитры. Цвета в формате ASS: &H00BBGGRR
-SUB_COLORS = {"white": "&H00FFFFFF", "yellow": "&H0000FFFF", "green": "&H0000FF66", "cyan": "&H00FFFF00",
-              "pink": "&H00FF66FF", "red": "&H003232FF"}
+# цвета и шрифты субтитров — в styles.py
 SUB_SIZES = {"S": 11, "M": 14, "L": 18, "XL": 22}
 # (Alignment, MarginV). ffmpeg для .srt берёт старую нумерацию SSA: 2 = низ, 10 = центр, 6 = верх
 SUB_POSITIONS = {"bottom": (2, 45), "center": (10, 0), "top": (6, 45)}
@@ -48,7 +51,8 @@ class EditOptions:
     max_len: int = 0
     language: str = "auto"
     # настройки субтитров
-    sub_color: str = "white"
+    sub_color: str = "white"  # ключ из styles.COLORS или свой цвет "#RRGGBB"
+    sub_font: str = "Montserrat"
     sub_size: str = "M"
     sub_pos: str = "bottom"
     sub_style: str = "outline"  # outline / box / caps
@@ -63,6 +67,7 @@ class EditOptions:
     # обрезка
     trim_start: float = 0
     trim_end: float = 0
+    smart_cut: bool = False  # ИИ выбирает самый интересный кусок длиной max_len
     # фото
     photos: bool = False
     photo_mode: str = "overlay"  # overlay = поверх видео, background = фоном за человеком
@@ -206,12 +211,18 @@ def write_srt(words: list, srt_path: Path, opt: EditOptions, start: float, end: 
 
 def subtitle_style(opt: EditOptions) -> str:
     align, margin = SUB_POSITIONS[opt.sub_pos]
-    style = [f"FontName=Arial", f"FontSize={SUB_SIZES[opt.sub_size]}", "Bold=1",
-             f"PrimaryColour={SUB_COLORS[opt.sub_color]}", f"Alignment={align}", f"MarginV={margin}"]
+    try:
+        color = styles.to_ass(opt.sub_color)
+        outline = "&H00FFFFFF" if styles.is_dark(opt.sub_color) else "&H00000000"  # тёмный текст — светлая обводка
+    except ValueError:
+        color, outline = "&H00FFFFFF", "&H00000000"
+    font = styles.FONT_NAMES.get(opt.sub_font, "MB Montserrat")
+    style = [f"FontName={font}", f"FontSize={SUB_SIZES[opt.sub_size]}", "Bold=1",
+             f"PrimaryColour={color}", f"Alignment={align}", f"MarginV={margin}"]
     if opt.sub_style == "box":
         style += ["BorderStyle=3", "OutlineColour=&H60000000", "Outline=6", "Shadow=0"]
     else:
-        style += ["BorderStyle=1", "OutlineColour=&H00000000", "Outline=2", "Shadow=1"]
+        style += ["BorderStyle=1", f"OutlineColour={outline}", "Outline=2", "Shadow=1"]
     return ",".join(style)
 
 
@@ -327,6 +338,47 @@ def _cached_words(base: Path, workdir: Path, opt: EditOptions, on_step) -> list:
     return words
 
 
+def smart_clip(base: Path, workdir: Path, opt: EditOptions, on_step, notes: list):
+    """ИИ выбирает лучший кусок. Ответ запоминаем, чтобы правки не спрашивали ИИ заново."""
+    words = _cached_words(base, workdir, opt, on_step)
+    cache = workdir / f"clip_{base.stem}_{opt.max_len}_{len(words)}.json"
+    if cache.exists():
+        clip = json.loads(cache.read_text())
+    elif not ai.available():
+        notes.append("🤖 ИИ не запущен (Ollama), поэтому взял начало видео")
+        return None
+    else:
+        on_step("🤖 ИИ выбирает лучший момент...")
+        try:
+            clip = ai.best_clip(words, opt.max_len)
+        except Exception as e:
+            log.warning("ИИ не смог выбрать кусок: %s", e)
+            clip = None
+        cache.write_text(json.dumps(clip))
+    if clip:
+        notes.append(f"🤖 ИИ выбрал лучший момент: {clip[0]:.0f}–{clip[1]:.0f} сек")
+    return clip
+
+
+def auto_photos(base: Path, workdir: Path, opt: EditOptions, on_step, notes: list, audio: bool):
+    """ИИ придумывает фото по смыслу речи, бот находит их в интернете."""
+    if not audio:
+        return
+    if not ai.available():
+        notes.append("🤖 Подобрать фото по смыслу может только ИИ (Ollama). Пришли фото или напиши, что найти.")
+        return
+    words = _cached_words(base, workdir, opt, on_step)
+    on_step("🤖 ИИ подбирает фото по смыслу...")
+    try:
+        ideas = ai.photo_ideas(words)
+    except Exception as e:
+        log.warning("ИИ не смог подобрать фото: %s", e)
+        return
+    for i, (query, word) in enumerate(ideas):
+        for path in photo_search.search_photos(query, 1, workdir / "photos", 100 + i):
+            opt.photo_files.append([str(path), word])
+
+
 def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: None) -> tuple[Path, list[str]]:
     """Монтирует видео. src и промежуточные файлы в workdir переиспользуются при правках.
     Возвращает путь к готовому видео и отчёт для пользователя (что сделано)."""
@@ -344,6 +396,9 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     # обрезка: сначала начало/конец, потом максимальная длина
     start = min(opt.trim_start, duration)
     end = max(duration - opt.trim_end, start)
+    clip = smart_clip(base, workdir, opt, on_step, notes) if opt.smart_cut and opt.max_len and audio else None
+    if clip:
+        start, end = max(start, clip[0]), min(end, clip[1])
     if opt.max_len:
         end = min(end, start + opt.max_len)
     length = end - start
@@ -372,6 +427,8 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     W, H, fit = frame_sizes(base, opt.aspect)
 
     # --- фото ---
+    if opt.photos and opt.photo_source == "auto" and not opt.photo_files:
+        auto_photos(base, workdir, opt, on_step, notes, audio)
     photos = [Path(p) for p, _ in opt.photo_files if Path(p).exists()] if opt.photos else []
     keywords = [k for p, k in opt.photo_files if Path(p).exists()] if opt.photos else []
     if opt.photos and not photos:
@@ -452,7 +509,8 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
             last = f"o{j}"
         vf += f";[{last}]null"
     if subs:
-        vf += f",subtitles=subs.srt:force_style='{subtitle_style(opt)}'"
+        fonts_dir = os.path.relpath(FONTS_DIR, workdir).replace("\\", "/")  # относительный путь: без проблем с C: на Windows
+        vf += f",subtitles=subs.srt:fontsdir={fonts_dir}:force_style='{subtitle_style(opt)}'"
     if opt.fades:
         vf += f",fade=t=in:st=0:d=0.5,fade=t=out:st={max(length - 0.5, 0):.2f}:d=0.5"
     vf += ",setsar=1,format=yuv420p[v]"

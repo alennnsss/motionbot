@@ -13,12 +13,14 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup,
                            LabeledPrice, Message, PreCheckoutQuery, ReactionTypeEmoji)
 
+import ai
 import db
 import edits
 import editor
 import photos
 import plans
-from config import ADMIN_IDS, BOT_TOKEN, DICTIONARY_FILE, LOCAL_API_URL, MAX_DOWNLOAD_MB, MAX_UPLOAD_MB, WORK_DIR, WORKERS
+import styles
+from config import ADMIN_IDS, BOT_TOKEN, DICTIONARY_FILE, PREVIEWS_DIR, LOCAL_API_URL, MAX_DOWNLOAD_MB, MAX_UPLOAD_MB, WORK_DIR, WORKERS
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("motionbot")
@@ -43,7 +45,8 @@ class Session:
     options: editor.EditOptions = field(default_factory=editor.EditOptions)
     quiz: list = field(default_factory=list)  # оставшиеся вопросы опроса
     awaiting_music: bool = False  # ждём ссылку или аудиофайл
-    awaiting_photos: str = ""  # "user" — ждём фото от клиента, "web" — ждём, что искать
+    awaiting_photos: str = ""
+    awaiting_color: bool = False  # ждём свой цвет субтитров (HEX)  # "user" — ждём фото от клиента, "web" — ждём, что искать
     use_credit: bool = False
     has_result: bool = False  # ролик уже был готов, дальше идут правки
     busy: bool = False
@@ -59,9 +62,12 @@ def questions_for(option: str) -> list:
     """Список вопросов: (поле настроек, текст вопроса, [(подпись кнопки, значение), ...])"""
     if option == "subtitles":
         return [
-            ("sub_color", "💬 Какого цвета субтитры?",
-             [("⚪ Белый", "white"), ("🟡 Жёлтый", "yellow"), ("🟢 Зелёный", "green"),
-              ("🔵 Голубой", "cyan"), ("🩷 Розовый", "pink"), ("🔴 Красный", "red")]),
+            ("sub_color", "💬 Какого цвета субтитры? Пример на картинке.",
+             [(f"{i}. {name}", key) for i, (name, key, _) in enumerate(styles.COLORS, 1)] + [("🎨 Свой цвет", "custom")],
+             PREVIEWS_DIR / "colors.png"),
+            ("sub_font", "🔤 Какой шрифт? Пример на картинке.",
+             [(f"{i}. {title}", title) for i, (title, _, _) in enumerate(styles.FONTS, 1)],
+             PREVIEWS_DIR / "fonts.png"),
             ("sub_size", "🔠 Какой размер текста?",
              [("Маленький", "S"), ("Средний", "M"), ("Большой", "L"), ("Огромный", "XL")]),
             ("sub_pos", "📍 Где разместить субтитры?",
@@ -84,7 +90,8 @@ def questions_for(option: str) -> list:
         return [
             ("photo_mode", "🖼 Как показывать фото?",
              [("Поверх видео (всплывают)", "overlay"), ("Фоном за человеком", "background")]),
-            ("photo_source", "📥 Откуда взять фото?", [("📤 Пришлю сам", "user"), ("🔎 Найди в интернете", "web")]),
+            ("photo_source", "📥 Откуда взять фото?",
+             [("📤 Пришлю сам", "user"), ("🔎 Найду по твоим словам", "web"), ("🤖 Подберу по смыслу речи (ИИ)", "auto")]),
         ]
     if option == "color":
         return [("color_preset", "🎨 Какой цвет картинки?",
@@ -111,6 +118,7 @@ def main_menu(o: editor.EditOptions) -> InlineKeyboardMarkup:
          b(text=f"{onoff(o.photos)} Фото", callback_data="opt:photos")],
         [b(text=f"📐 Формат: {aspect}", callback_data="cycle:aspect"),
          b(text=f"⏱ Длина: {length}", callback_data="cycle:max_len")],
+        [b(text=f"{onoff(o.smart_cut)} 🤖 ИИ выберет лучший момент", callback_data="opt:smart_cut")],
         [b(text="▶️ Начать монтаж", callback_data="go"),
          b(text="✖️ Отмена", callback_data="cancel")],
     ])
@@ -134,8 +142,11 @@ def render(s: Session) -> tuple[str, InlineKeyboardMarkup]:
     if s.awaiting_music:
         return ("🔗 Пришли ссылку на звук (TikTok, YouTube, SoundCloud, Instagram) или отправь аудиофайл.",
                 InlineKeyboardMarkup(inline_keyboard=[[b(text="← Выбрать из наших треков", callback_data="music_back")]]))
+    if s.awaiting_color:
+        return ("🎨 Напиши свой цвет в формате HEX, например #FF8800.\nПодобрать цвет: htmlcolorcodes.com",
+                InlineKeyboardMarkup(inline_keyboard=[[b(text="← Назад к цветам", callback_data="color_back")]]))
     if s.quiz:
-        _, question, answers = s.quiz[0]
+        question, answers = s.quiz[0][1], s.quiz[0][2]
         buttons = [b(text=label, callback_data=f"ans:{i}") for i, (label, _) in enumerate(answers)]
         rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
         rows.append([b(text="Пропустить ➡️", callback_data="ans:skip")])
@@ -150,8 +161,33 @@ def result_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
-async def show(call: CallbackQuery, s: Session):
+def preview_for(s: Session) -> Path | None:
+    """Картинка-пример к текущему вопросу (шрифты, цвета)."""
+    if s.quiz and not (s.awaiting_color or s.awaiting_music or s.awaiting_photos) and len(s.quiz[0]) > 3:
+        return s.quiz[0][3]
+    return None
+
+
+async def send_screen(s: Session, prefix: str = ""):
+    """Отправляет текущий экран новым сообщением (с картинкой-примером, если она есть)."""
     text, kb = render(s)
+    preview = preview_for(s)
+    if preview and preview.exists():
+        await bot.send_photo(s.chat_id, FSInputFile(preview), caption=prefix + text, reply_markup=kb)
+    else:
+        await bot.send_message(s.chat_id, prefix + text, reply_markup=kb)
+
+
+async def show(call: CallbackQuery, s: Session):
+    """Обновляет экран: редактирует сообщение с кнопками или, если нужна картинка, присылает новое."""
+    text, kb = render(s)
+    if preview_for(s) or call.message.photo:
+        try:
+            await call.message.delete()
+        except Exception:
+            pass
+        await send_screen(s)
+        return
     try:
         await call.message.edit_text(text, reply_markup=kb)
     except Exception as e:
@@ -291,8 +327,7 @@ async def on_video(message: Message):
     s = Session(user_id=message.from_user.id, chat_id=message.chat.id, file_id=media.file_id,
                 duration=duration, workdir=new_workdir())
     sessions[s.user_id] = s
-    text, kb = render(s)
-    await message.answer(text, reply_markup=kb)
+    await send_screen(s)
 
 
 def get_session(call: CallbackQuery) -> Session | None:
@@ -311,6 +346,10 @@ async def on_option(call: CallbackQuery):
         setattr(o, name, not getattr(o, name))
         if getattr(o, name):
             s.quiz = questions_for(name)  # включили опцию — задаём вопросы
+        if name == "smart_cut" and o.smart_cut and not o.max_len:
+            o.max_len = 60  # лучший момент имеет смысл только с ограничением длины
+        if name == "smart_cut" and o.smart_cut and not ai.available():
+            await call.answer("ИИ (Ollama) не запущен на компьютере. Без него возьму начало видео.", show_alert=True)
     else:
         values = CYCLES[name]
         setattr(o, name, values[(values.index(getattr(o, name)) + 1) % len(values)])
@@ -324,16 +363,20 @@ async def on_answer(call: CallbackQuery):
     if not s or not s.quiz:
         await call.answer()
         return
-    field_name, _, answers = s.quiz.pop(0)
+    question = s.quiz.pop(0)
+    field_name, answers = question[0], question[2]
     choice = call.data.split(":", 1)[1]
     if choice != "skip":
         value = answers[int(choice)][1]
         setattr(s.options, field_name, value)
         if field_name == "music_track" and value == "custom":
             s.awaiting_music = True
+        if field_name == "sub_color" and value == "custom":
+            s.options.sub_color = "white"
+            s.awaiting_color = True
         if field_name == "photo_source":
-            s.awaiting_photos = value
-    elif field_name == "photo_source":
+            s.awaiting_photos = "" if value == "auto" else value
+    elif field_name == "photo_source" and s.options.photo_source != "auto":
         s.awaiting_photos = s.options.photo_source
     await show(call, s)
     await call.answer()
@@ -351,6 +394,18 @@ async def on_photos_done(call: CallbackQuery):
     s.awaiting_photos = ""
     if call.data == "photos_cancel" and not s.options.photo_files:
         s.options.photos = False
+    await show(call, s)
+    await call.answer()
+
+
+@dp.callback_query(F.data == "color_back")
+async def on_color_back(call: CallbackQuery):
+    s = get_session(call)
+    if not s:
+        await call.answer()
+        return
+    s.awaiting_color = False
+    s.quiz.insert(0, questions_for("subtitles")[0])
     await show(call, s)
     await call.answer()
 
@@ -423,8 +478,7 @@ async def on_settings(call: CallbackQuery):
         await call.answer("Видео уже удалено, отправь его заново", show_alert=True)
         return
     s.quiz, s.awaiting_music, s.awaiting_photos = [], False, ""
-    text, kb = render(s)
-    await call.message.answer(text, reply_markup=kb)
+    await send_screen(s)
     await call.answer()
 
 
@@ -441,8 +495,7 @@ async def set_custom_music(message: Message, s: Session, path: Path):
         await start_job(s)
         return
     await message.answer("✅ Звук получен.")
-    text, kb = render(s)
-    await message.answer(text, reply_markup=kb)
+    await send_screen(s)
 
 
 @dp.message(F.audio | F.voice | (F.document & F.document.mime_type.startswith("audio/")))
@@ -487,6 +540,16 @@ async def on_text(message: Message):
         await set_custom_music(message, s, path)
         return
 
+    if s.awaiting_color:
+        try:
+            s.options.sub_color = styles.to_hex(message.text)
+        except ValueError:
+            await message.answer("Не понял цвет. Напиши так: #FF8800")
+            return
+        s.awaiting_color = False
+        await send_screen(s, prefix=f"✅ Цвет {s.options.sub_color}\n\n")
+        return
+
     m = re.search(r"(?:найди|добавь|поищи)\s+фото\s+(.+)", message.text, re.IGNORECASE)
     if s.awaiting_photos == "web" or m:
         if s.busy:
@@ -500,16 +563,27 @@ async def on_text(message: Message):
         return
 
     old_replacements = len(s.options.replacements)
-    done = edits.apply_edits(message.text, s.options)
+    done, photo_queries = [], []
+    if ai.available():
+        status = await message.answer("🤖 Думаю над правкой...")
+        try:
+            done, photo_queries = await asyncio.to_thread(ai.parse_edits, message.text, s.options)
+        except Exception as e:
+            log.warning("ИИ не разобрал правку: %s", e)
+        await status.delete()
+    if not done and not photo_queries:
+        done = edits.apply_edits(message.text, s.options)  # запасной вариант: правила
     for _, new in s.options.replacements[old_replacements:]:
         db.add_words(s.user_id, [new])  # «замени Маша на Магжан» — запоминаем Магжан на будущее
+    if photo_queries:
+        await search_and_add_photos(message, s, ", ".join(photo_queries))
+        return
     if not done:
         await message.answer("Не понял правку 🤔\n\n" + edits.HELP)
         return
     if not s.has_result:
         # правки до первого монтажа — просто обновляем настройки
-        text, kb = render(s)
-        await message.answer("Учёл: " + ", ".join(done) + ".\n\n" + text, reply_markup=kb)
+        await send_screen(s, prefix="Учёл: " + ", ".join(done) + ".\n\n")
         return
     await message.answer("Понял: " + ", ".join(done) + ". Перемонтирую...")
     await start_job(s)
@@ -537,8 +611,7 @@ async def search_and_add_photos(message: Message, s: Session, text: str):
         await message.answer("Перемонтирую с фото...")
         await start_job(s)
         return
-    text, kb = render(s)
-    await message.answer(text, reply_markup=kb)
+    await send_screen(s)
 
 
 @dp.message(F.photo | (F.document & F.document.mime_type.startswith("image/")))
@@ -563,8 +636,7 @@ async def on_photo(message: Message):
         pass
     if not s.awaiting_photos:
         s.awaiting_photos = "user"
-        text, kb = render(s)
-        await message.answer(text, reply_markup=kb)
+        await send_screen(s)
 
 
 # ---------- Словарь имён и слов для распознавания ----------
