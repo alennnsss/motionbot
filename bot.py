@@ -241,9 +241,15 @@ async def handle_job(job: Job):
     status = await bot.send_message(job.chat_id, "⬇️ Скачиваю видео...")
     loop = asyncio.get_running_loop()
 
+    async def set_status(text: str):
+        try:
+            await status.edit_text(text)
+        except Exception:
+            pass  # статус не важен, ошибка тут не должна ломать монтаж
+
     def on_step(text: str):
         # вызывается из рабочего потока, поэтому через run_coroutine_threadsafe
-        asyncio.run_coroutine_threadsafe(status.edit_text(text), loop)
+        asyncio.run_coroutine_threadsafe(set_status(text), loop)
 
     try:
         src = workdir / "input.mp4"
