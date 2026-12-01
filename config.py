@@ -42,6 +42,11 @@ PEXELS_API_KEY = os.getenv("PEXELS_API_KEY", "").strip()
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434").rstrip("/")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
 
+# Админ-панель: http://localhost:8080 (пусто = выключена)
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "").strip()
+ADMIN_HOST = os.getenv("ADMIN_HOST", "127.0.0.1")  # 127.0.0.1 = открывается только на этом компьютере
+ADMIN_PORT = int(os.getenv("ADMIN_PORT", "8080"))
+
 WORK_DIR = BASE_DIR / "work"
 DICTIONARY_FILE = BASE_DIR / "dictionary.txt"
 MODELS_DIR = BASE_DIR / "models"

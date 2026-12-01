@@ -4,7 +4,7 @@ import logging
 import re
 import shutil
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
@@ -21,7 +21,7 @@ import editor
 import photos
 import plans
 import styles
-from config import ADMIN_IDS, BOT_TOKEN, DICTIONARY_FILE, PREVIEWS_DIR, LOCAL_API_URL, MAX_DOWNLOAD_MB, MAX_UPLOAD_MB, WORK_DIR, WORKERS
+from config import ADMIN_HOST, ADMIN_IDS, ADMIN_PASSWORD, ADMIN_PORT, BOT_TOKEN, DICTIONARY_FILE, PREVIEWS_DIR, LOCAL_API_URL, MAX_DOWNLOAD_MB, MAX_UPLOAD_MB, WORK_DIR, WORKERS
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("motionbot")
@@ -32,6 +32,17 @@ if not BOT_TOKEN:
 session = AiohttpSession(api=TelegramAPIServer.from_base(LOCAL_API_URL, is_local=True)) if LOCAL_API_URL else None
 bot = Bot(BOT_TOKEN, session=session)
 dp = Dispatcher()
+
+
+@dp.update.outer_middleware()
+async def track_users(handler, event, data):
+    """Каждое сообщение: запоминаем пользователя для CRM и не пускаем заблокированных."""
+    user = data.get("event_from_user")
+    if user:
+        db.touch_user(user.id, user.username, user.first_name)
+        if db.is_blocked(user.id):
+            return None
+    return await handler(event, data)
 b = InlineKeyboardButton
 
 
@@ -51,6 +62,7 @@ class Session:
     use_credit: bool = False
     has_result: bool = False  # ролик уже был готов, дальше идут правки
     busy: bool = False
+    video_id: int = 0
 
 
 sessions: dict[int, Session] = {}
@@ -525,6 +537,7 @@ async def start_job(s: Session):
         s.use_credit = use_credit
         db.consume(s.user_id, use_credit)
     s.options.hotwords = " ".join(dictionary_words(s.user_id))
+    s.video_id = db.add_video(s.user_id, s.duration, json.dumps(asdict(s.options), ensure_ascii=False), s.has_result)
     s.busy = True
     await queue.put(s)
     await bot.send_message(s.chat_id, f"⏳ Видео в очереди (место: {queue.qsize()}). Пришлю, когда будет готово.")
@@ -777,9 +790,11 @@ async def handle_job(s: Session):
         await bot.send_video(s.chat_id, FSInputFile(result), caption=caption[:1000],
                              supports_streaming=True, reply_markup=result_keyboard())
         s.has_result = True
+        db.finish_video(s.video_id)
         await status.delete()
     except Exception as e:
         log.exception("Ошибка обработки видео")
+        db.finish_video(s.video_id, str(e)[:2000])
         if not s.has_result:
             db.refund(s.user_id, s.use_credit)
         await bot.send_message(s.chat_id, "😔 Не получилось обработать видео. Попытка не списана, "
@@ -808,6 +823,12 @@ async def main():
     WORK_DIR.mkdir(exist_ok=True)
     for _ in range(WORKERS):
         asyncio.create_task(worker())
+    if ADMIN_PASSWORD:
+        import admin
+        await admin.start(bot, ADMIN_HOST, ADMIN_PORT)
+        log.info("Админ-панель: http://%s:%s", "localhost" if ADMIN_HOST == "127.0.0.1" else ADMIN_HOST, ADMIN_PORT)
+    else:
+        log.info("Админ-панель выключена: задай ADMIN_PASSWORD в .env")
     log.info("Бот запущен")
     await dp.start_polling(bot)
 
