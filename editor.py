@@ -94,6 +94,18 @@ def _fmt_time(t: float) -> str:
     return f"{h:02}:{m:02}:{s:02},{ms:03}"
 
 
+def load_audio(path: Path):
+    """Достаём звук через ffmpeg (16 кГц, моно) сами, а не через PyAV:
+    у новых версий PyAV faster-whisper падает с ошибкой про metadata_errors."""
+    import numpy as np
+
+    out = subprocess.run([FFMPEG, "-nostdin", "-i", str(path), "-vn", "-ac", "1", "-ar", "16000",
+                          "-f", "s16le", "-"], capture_output=True)
+    if out.returncode != 0:
+        raise RuntimeError(f"ffmpeg не смог достать звук:\n{out.stderr.decode(errors='replace')[-800:]}")
+    return np.frombuffer(out.stdout, np.int16).astype(np.float32) / 32768.0
+
+
 def make_srt(path: Path, srt_path: Path, language: str, words_per_line: int = 4) -> int:
     """Распознаёт речь и пишет короткие субтитры (по 3-4 слова, как в Reels). Возвращает число строк."""
     global _whisper
@@ -103,12 +115,13 @@ def make_srt(path: Path, srt_path: Path, language: str, words_per_line: int = 4)
         _whisper = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
 
     lang = None if language == "auto" else language
-    segments, info = _whisper.transcribe(str(path), language=lang, word_timestamps=True, vad_filter=True)
+    audio = load_audio(path)
+    segments, info = _whisper.transcribe(audio, language=lang, word_timestamps=True, vad_filter=True)
     words = [w for seg in segments for w in (seg.words or [])]
     if not words:
         # на тихой записи фильтр тишины (VAD) может выкинуть всю речь, пробуем без него
         log.info("Whisper: с VAD слов нет, пробую без VAD")
-        segments, info = _whisper.transcribe(str(path), language=lang, word_timestamps=True, vad_filter=False)
+        segments, info = _whisper.transcribe(audio, language=lang, word_timestamps=True, vad_filter=False)
         words = [w for seg in segments for w in (seg.words or [])]
     log.info("Whisper: язык=%s (%.0f%%), слов=%d, текст: %s", info.language, info.language_probability * 100,
              len(words), "".join(w.word for w in words)[:300])
