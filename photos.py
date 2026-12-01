@@ -8,12 +8,17 @@
 
 import json
 import logging
+import re
 import subprocess
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from config import FFMPEG, PEXELS_API_KEY
+from PIL import Image, ImageDraw, ImageFont
+
+from config import FFMPEG, FONTS_DIR, PEXELS_API_KEY
+from styles import FONTS
 
 log = logging.getLogger("motionbot.photos")
 HEADERS = {"User-Agent": "MotionBot/1.0 (telegram video editor bot)"}
@@ -85,3 +90,167 @@ def search_photos(query: str, n: int, dest: Path, start_index: int = 0) -> list[
         finally:
             raw.unlink(missing_ok=True)
     return result
+
+
+# ---------- Картинки к словам (C++, Python, Алматы...) ----------
+
+def _wikipedia_image(query: str, lang: str) -> str | None:
+    """Главная картинка статьи Википедии: логотип языка, фото города, портрет человека."""
+    q = urllib.parse.urlencode({
+        "action": "query", "format": "json", "generator": "search", "gsrsearch": query, "gsrlimit": 3,
+        "prop": "pageimages", "piprop": "thumbnail", "pithumbsize": 900,
+    })
+    data = _get_json(f"https://{lang}.wikipedia.org/w/api.php?{q}")
+    pages = sorted(data.get("query", {}).get("pages", {}).values(), key=lambda p: p.get("index", 0))
+    for p in pages:
+        if p.get("thumbnail", {}).get("source"):
+            return p["thumbnail"]["source"]
+    return None
+
+
+def term_image(query: str, cache_dir: Path) -> Path | None:
+    """Ищет картинку для слова. Результат хранится в cache_dir, второй раз в интернет не ходим."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    slug = re.sub(r"[^\w+#-]+", "_", query.lower()).strip("_")[:60] or "x"
+    out, miss = cache_dir / f"{slug}.png", cache_dir / f"{slug}.none"
+    if out.exists():
+        return out
+    if miss.exists() and time.time() - miss.stat().st_mtime < 86400:
+        return None
+    url = None
+    langs = ["ru", "en"] if re.search(r"[а-яёәғқңөұүһі]", query, re.IGNORECASE) else ["en", "ru"]
+    for lang in langs:
+        try:
+            url = _wikipedia_image(query, lang)
+        except Exception as e:
+            log.warning("Википедия (%s) не ответила: %s", lang, e)
+        if url:
+            break
+    if url:
+        raw = cache_dir / f"{slug}.raw"
+        try:
+            req = urllib.request.Request(url, headers=HEADERS)
+            with urllib.request.urlopen(req, timeout=30) as r:
+                raw.write_bytes(r.read())
+            Image.open(raw).convert("RGBA").save(out)  # png: у логотипов сохраняется прозрачность
+            return out
+        except Exception as e:
+            log.warning("Не скачалась картинка %s: %s", url, e)
+        finally:
+            raw.unlink(missing_ok=True)
+    found = search_photos(query, 1, cache_dir / "tmp", 0)  # запасной вариант: фотостоки
+    if found:
+        Image.open(found[0]).convert("RGBA").save(out)
+        found[0].unlink(missing_ok=True)
+        return out
+    miss.touch()
+    return None
+
+
+# ---------- Карточки для показа поверх видео ----------
+
+ACCENT = (47, 107, 255)
+CARD_BG = (18, 24, 44)
+
+
+def _font(size: int):
+    return ImageFont.truetype(str(FONTS_DIR / FONTS[0][2]), max(size, 10))
+
+
+def _rounded(img: Image.Image, radius: int) -> Image.Image:
+    mask = Image.new("L", img.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, img.width - 1, img.height - 1), radius, fill=255)
+    out = img.convert("RGBA")
+    out.putalpha(Image.composite(out.getchannel("A"), mask, mask))
+    return out
+
+
+def _cover(img: Image.Image, w: int, h: int) -> Image.Image:
+    k = max(w / img.width, h / img.height)
+    img = img.resize((max(int(img.width * k), w), max(int(img.height * k), h)), Image.LANCZOS)
+    left, top = (img.width - w) // 2, (img.height - h) // 3  # чуть выше центра: обычно там лицо или предмет
+    return img.crop((left, top, left + w, top + h))
+
+
+def _contain(img: Image.Image, w: int, h: int) -> Image.Image:
+    k = min(w / img.width, h / img.height)
+    return img.resize((max(int(img.width * k), 1), max(int(img.height * k), 1)), Image.LANCZOS)
+
+
+def _is_logo(img: Image.Image) -> bool:
+    """Логотип: прозрачный фон или маленькая картинка. Его не растягиваем, а ставим на тёмную плашку."""
+    if img.mode == "RGBA" and img.getchannel("A").getextrema()[0] < 250:
+        return True
+    return max(img.size) < 360
+
+
+def _pill(draw: ImageDraw.ImageDraw, text: str, x: int, y: int, size: int, anchor: str = "rb"):
+    """Синяя подпись-«таблетка», как в примерах монтажа."""
+    font = _font(size)
+    tw = draw.textlength(text, font=font)
+    pad_x, pad_y = size * 0.6, size * 0.35
+    w, h = tw + pad_x * 2, size + pad_y * 2
+    left = {"rb": x - w, "lb": x, "mb": x - w / 2, "lt": x, "mt": x - w / 2}[anchor]
+    top = y - h if anchor.endswith("b") else y
+    draw.rounded_rectangle((left, top, left + w, top + h), h / 2, fill=ACCENT + (255,))
+    draw.text((left + w / 2, top + h / 2), text, font=font, fill="white", anchor="mm")
+
+
+def make_card(src: Path, dst: Path, W: int, H: int, style: str, label: str = "") -> None:
+    """Готовит картинку для показа поверх видео (png с прозрачностью нужного размера).
+
+    card — карточка со скруглёнными углами вверху кадра; top — на всю ширину в верхней половине;
+    full — на весь экран.
+    """
+    img = Image.open(src)
+    img = img.convert("RGBA")
+    logo = _is_logo(img)
+    label = label.strip()
+
+    if style == "full":
+        if logo:
+            out = Image.new("RGBA", (W, H), CARD_BG + (255,))
+            pic = _contain(img, int(W * 0.6), int(H * 0.35))
+            out.alpha_composite(pic, ((W - pic.width) // 2, int(H * 0.3 - pic.height / 2)))
+        else:
+            out = _cover(img, W, H)
+        if label:
+            _pill(ImageDraw.Draw(out), label, int(W * 0.06), int(H * 0.06), int(H * 0.03), "lt")
+        out.save(dst)
+        return
+
+    if style == "top":
+        h = int(H * 0.46)
+        if logo:
+            out = Image.new("RGBA", (W, h), CARD_BG + (255,))
+            pic = _contain(img, int(W * 0.5), int(h * 0.6))
+            out.alpha_composite(pic, ((W - pic.width) // 2, (h - pic.height) // 2))
+        else:
+            out = _cover(img, W, h)
+        d = ImageDraw.Draw(out)
+        d.rectangle((0, h - max(H // 300, 3), W, h), fill=ACCENT + (255,))
+        if label:
+            _pill(d, label, W // 2, h - int(H * 0.02), int(H * 0.027), "mb")
+        out.save(dst)
+        return
+
+    # card
+    cw = int(W * 0.86) // 2 * 2
+    if logo:
+        ch = int(cw * 0.34)
+        out = Image.new("RGBA", (cw, ch), CARD_BG + (240,))
+        pic = _contain(img, int(ch * 0.62), int(ch * 0.62))
+        d = ImageDraw.Draw(out)
+        if label:  # логотип слева, крупная подпись справа (как «C++ курс» в примере)
+            out.alpha_composite(pic, (int(ch * 0.2), (ch - pic.height) // 2))
+            d.text((int(ch * 0.2) + pic.width + int(ch * 0.16), ch // 2), label, font=_font(int(ch * 0.3)),
+                   fill="white", anchor="lm")
+        else:
+            out.alpha_composite(pic, ((cw - pic.width) // 2, (ch - pic.height) // 2))
+    else:
+        aspect = min(max(img.width / img.height, 1.15), 1.7)
+        ch = min(int(cw / aspect), int(H * 0.34))
+        out = _cover(img, cw, ch)
+        if label:
+            _pill(ImageDraw.Draw(out), label, cw - int(ch * 0.05), ch - int(ch * 0.05), int(H * 0.025))
+    _rounded(out, int(cw * 0.045)).save(dst)

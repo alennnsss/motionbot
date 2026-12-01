@@ -14,6 +14,7 @@ import time
 import urllib.request
 
 import styles
+import subs
 from config import OLLAMA_MODEL, OLLAMA_URL
 
 log = logging.getLogger("motionbot.ai")
@@ -77,7 +78,11 @@ FIELDS = {
     "color_preset": '"bright" | "warm" | "cold" | "cinema" | "bw"',
     "photo_mode": '"overlay" (поверх) | "background" (фоном за человеком)',
     "smart_cut": "bool — выбрать самый интересный кусок (вместе с max_len)",
-    "sub_anim": '"pop" (выпрыгивают) | "karaoke" (подсветка текущего слова) | "typewriter" (по одному слову) | "fade" | "none"',
+    "sub_anim": '"pop" (выпрыгивают) | "karaoke" (подсветка текущего слова) | "boxword" (плашка под текущим словом) | '
+                '"duo" (маленькие слова + большое акцентное) | "typewriter" (по одному слову) | "slide" (выезжают снизу) | '
+                '"bounce" (пружинка) | "blur" (из размытия) | "fade" | "none"',
+    "photo_style": '"card" (карточка сверху) | "top" (верхняя половина кадра) | "full" (на весь экран) — как показывать картинки',
+    "term_images": "bool — сам показывать картинку/логотип, когда в речи звучит название (C++, Python, город)",
     "sub_hl_color": "цвет подсветки слов, как sub_color",
     "sub_keywords": "bool — выделять важные слова цветом и ставить эмодзи",
     "remove_fillers": "bool — вырезать слова-паразиты (э-э, ну, короче)",
@@ -109,7 +114,7 @@ def _valid(field: str, value, current):
         "sub_style": {"outline", "box", "caps"}, "music_volume": {"low", "mid", "high"},
         "color_preset": {"bright", "warm", "cold", "cinema", "bw"}, "photo_mode": {"overlay", "background"},
         "sub_font": {t for t, _, _ in styles.FONTS},
-        "sub_anim": {"pop", "karaoke", "typewriter", "fade", "none"},
+        "sub_anim": set(subs.ANIMATIONS), "photo_style": {"card", "top", "full"},
     }
     if field in allowed:
         return value if value in allowed[field] else None
@@ -291,3 +296,22 @@ def site_facts(page_text: str) -> dict:
         page_text[:8000],
     )
     return data if isinstance(data, dict) else {}
+
+
+# ---------- 7. Картинки к словам ----------
+
+def term_ideas(text: str) -> list[tuple[str, str, str]]:
+    """Слова из речи, к которым стоит показать картинку. Возвращает [(слово как в тексте, запрос, подпись)]."""
+    data = ask_json(
+        "Это расшифровка короткого видео. Найди до 8 конкретных вещей, которые зритель захочет УВИДЕТЬ в момент, "
+        "когда о них говорят: технологии и языки программирования, бренды, продукты, компании, известные люди, "
+        "города и места, конкретные предметы. Не бери общие слова (жизнь, работа, люди). Для каждой дай: word — "
+        "слово ровно как в тексте, query — точное название статьи в английской Википедии, label — короткая подпись "
+        "на языке ролика (1-3 слова). Ответь JSON: {\"items\": [{\"word\": \"...\", \"query\": \"...\", \"label\": \"...\"}]}.",
+        text[:6000],
+    )
+    items = []
+    for it in data.get("items") or []:
+        if isinstance(it, dict) and all(isinstance(it.get(k), str) and it[k].strip() for k in ("word", "query")):
+            items.append((it["word"].strip(), it["query"].strip(), str(it.get("label") or it["word"]).strip()[:30]))
+    return items[:8]

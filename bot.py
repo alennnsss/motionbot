@@ -81,6 +81,8 @@ CTA_TEXTS = [
     "Ссылка в профиле",
     "Пиши «ХОЧУ» в директ",
 ]
+PHOTO_STYLE_Q = ("photo_style", "🖼 Как показывать картинки поверх видео?",
+                 [("🃏 Карточка сверху", "card"), ("⬆️ Верхняя половина кадра", "top"), ("🖥 На весь экран", "full")])
 SUB_DETAILS = {"sub_color", "sub_font", "sub_size", "sub_pos", "sub_style", "sub_anim", "sub_hl_color", "sub_words"}
 
 
@@ -99,9 +101,9 @@ def subtitle_details() -> list:
          [("⬇️ Снизу", "bottom"), ("⏺ По центру", "center"), ("⬆️ Сверху", "top")]),
         ("sub_style", "🎨 Какой стиль?",
          [("С обводкой", "outline"), ("На тёмной плашке", "box"), ("КАПСОМ", "caps")]),
-        ("sub_anim", "🎬 Как появляются слова?",
-         [("💥 Выпрыгивают", "pop"), ("🎤 Караоке: подсветка слова", "karaoke"),
-          ("⌨️ По одному слову", "typewriter"), ("🌫 Плавно", "fade"), ("Без анимации", "none")]),
+        ("sub_anim", "🎬 Как появляются слова? Все варианты на видео.",
+         [(f"{i}. {subs.ANIMATION_NAMES[a]}", a) for i, a in enumerate(subs.ANIMATIONS, 1)],
+         PREVIEWS_DIR / "animations.mp4"),
         ("sub_hl_color", "🖍 Цвет подсветки (текущее и важные слова)?",
          [("🟡 Жёлтый", "yellow"), ("🟢 Зелёный", "green"), ("🟠 Оранжевый", "orange"), ("🩷 Розовый", "pink"),
           ("🔵 Голубой", "cyan"), ("🔴 Красный", "red")]),
@@ -122,6 +124,8 @@ def questions_for(option: str) -> list:
             ("language", "🗣 На каком языке говорят в видео?",
              [("Определить сам", "auto"), ("Русский", "ru"), ("Қазақша", "kk")]),
         ]
+    if option == "term_images":
+        return [PHOTO_STYLE_Q]
     if option == "hook":
         return [("hook_text", "🪝 Заголовок на первые 2 секунды цепляет зрителя, чтобы он не пролистал. Какой поставить?",
                  [("🤖 Придумай сам", ""), ("✍️ Напишу свой", "custom")])]
@@ -144,6 +148,7 @@ def questions_for(option: str) -> list:
         return [
             ("photo_mode", "🖼 Как показывать фото?",
              [("Поверх видео (всплывают)", "overlay"), ("Фоном за человеком", "background")]),
+            PHOTO_STYLE_Q,
             ("photo_source", "📥 Откуда взять фото?",
              [("📤 Пришлю сам", "user"), ("🔎 Найду по твоим словам", "web"), ("🤖 Подберу по смыслу речи (ИИ)", "auto")]),
         ]
@@ -178,6 +183,7 @@ def main_menu(o: editor.EditOptions) -> InlineKeyboardMarkup:
          b(text=f"{onoff(o.audio_clean)} Чистый звук", callback_data="opt:audio_clean")],
         [b(text=f"{onoff(o.cta)} Финальный слайд", callback_data="opt:cta"),
          b(text=f"{onoff(o.smart_cut)} 🤖 Лучший момент", callback_data="opt:smart_cut")],
+        [b(text=f"{onoff(o.term_images)} 🧠 Картинки к словам (C++, Python, Алматы…)", callback_data="opt:term_images")],
         [b(text="▶️ Начать монтаж", callback_data="go"),
          b(text="✖️ Отмена", callback_data="cancel")],
     ])
@@ -240,7 +246,9 @@ async def send_screen(s: Session, prefix: str = ""):
     """Отправляет текущий экран новым сообщением (с картинкой-примером, если она есть)."""
     text, kb = render(s)
     preview = preview_for(s)
-    if preview and preview.exists():
+    if preview and preview.exists() and preview.suffix == ".mp4":  # пример анимаций: зацикленное видео как GIF
+        await bot.send_animation(s.chat_id, FSInputFile(preview), caption=prefix + text, reply_markup=kb)
+    elif preview and preview.exists():
         await bot.send_photo(s.chat_id, FSInputFile(preview), caption=prefix + text, reply_markup=kb)
     else:
         await bot.send_message(s.chat_id, prefix + text, reply_markup=kb)
@@ -249,7 +257,7 @@ async def send_screen(s: Session, prefix: str = ""):
 async def show(call: CallbackQuery, s: Session):
     """Обновляет экран: редактирует сообщение с кнопками или, если нужна картинка, присылает новое."""
     text, kb = render(s)
-    if preview_for(s) or call.message.photo:
+    if preview_for(s) or call.message.photo or call.message.animation:
         try:
             await call.message.delete()
         except Exception:
@@ -275,7 +283,8 @@ async def cmd_start(message: Message):
         "📐 сделаю вертикальный формат 9:16\n"
         "🎵 добавлю музыку (нашу или твою по ссылке), 🎨 цвет, ✨ плавное начало и конец\n\n"
         "🖼 добавлю фото (твои или найду в интернете) поверх видео или фоном за тобой\n"
-        "✨ анимированные субтитры (караоке, выпрыгивают), 8 готовых стилей, эмодзи\n"
+        "✨ анимированные субтитры (10 анимаций), 11 готовых стилей, эмодзи\n"
+        "🧠 сам покажу картинку, когда ты говоришь «C++», «Python», «Алматы»\n"
         "🪝 заголовок в начале, 🎬 финальный слайд «Пиши МОНТАЖ…», 🧹 уберу «э-э» и «ну»\n"
         "🔗 пришли ссылку на сайт — возьму с него информацию для ролика\n"
         "📝 напишу описание и хэштеги\n\n"
@@ -601,7 +610,7 @@ async def on_go(call: CallbackQuery):
         return
     o = s.options
     if not (o.cut_silence or o.subtitles or o.music or o.fades or o.color or o.aspect != "orig" or o.max_len
-            or o.photos or o.remove_fillers or o.autozoom or o.hook or o.audio_clean or o.cta):
+            or o.photos or o.remove_fillers or o.autozoom or o.hook or o.audio_clean or o.cta or o.term_images):
         await call.answer("Ничего не выбрано. Отметь хотя бы одну опцию.", show_alert=True)
         return
     await call.message.edit_text("⏳ Принято!")

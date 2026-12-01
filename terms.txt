@@ -1,0 +1,44 @@
+# Слова, к которым бот сам показывает картинку (опция «Картинки к словам»).
+# Формат: как говорят (через |, можно регулярные выражения) = что искать в Википедии = подпись на картинке
+# Добавляй свои строки: бренды, продукты, места, людей. Регистр не важен.
+
+c\+\+|си плюс плюс|си\+\+|си плюс-плюс = C++ = C++
+python|питон\w*|пайтон\w* = Python programming language = Python
+javascript|джаваскрипт\w*|js = JavaScript = JavaScript
+java|джав\w* = Java programming language = Java
+c#|си шарп = C Sharp programming language = C#
+php|пхп = PHP = PHP
+1с|1c|один эс = 1C:Enterprise = 1С
+html = HTML = HTML
+css = CSS = CSS
+sql = SQL = SQL
+react|реакт\w* = React JavaScript library = React
+golang|go lang = Go programming language = Go
+kotlin|котлин\w* = Kotlin programming language = Kotlin
+swift = Swift programming language = Swift
+linux|линукс\w* = Linux = Linux
+windows|виндовс\w* = Microsoft Windows = Windows
+android|андроид\w* = Android operating system = Android
+iphone|айфон\w* = iPhone = iPhone
+macbook|макбук\w* = MacBook = MacBook
+chatgpt|чат gpt|чат джипити|чатгпт = ChatGPT = ChatGPT
+нейросет\w*|искусственн\w* интеллект\w* = Artificial intelligence = ИИ
+github|гитхаб\w* = GitHub = GitHub
+instagram|инстаграм\w* = Instagram = Instagram
+tiktok|тикток\w* = TikTok = TikTok
+youtube|ютуб\w* = YouTube = YouTube
+telegram|телеграм\w* = Telegram software = Telegram
+whatsapp|ватсап\w* = WhatsApp = WhatsApp
+kaspi|каспи = Kaspi.kz = Kaspi
+google|гугл\w* = Google = Google
+apple|эппл\w* = Apple Inc. = Apple
+microsoft|майкрософт\w* = Microsoft = Microsoft
+tesla|тесл\w* = Tesla, Inc. = Tesla
+биткоин\w*|bitcoin = Bitcoin = Bitcoin
+алмат\w* = Almaty = Алматы
+астан\w* = Astana = Астана
+шымкент\w* = Shymkent = Шымкент
+казахстан\w*|қазақстан\w* = Kazakhstan = Казахстан
+байтерек\w* = Bayterek tower = Байтерек
+медеу = Medeu = Медеу
+чарын\w* = Charyn Canyon = Чарын

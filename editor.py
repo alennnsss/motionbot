@@ -14,6 +14,7 @@ import ai
 import photos as photo_search
 import styles
 import subs
+import terms
 from config import BASE_DIR, FFMPEG, FFPROBE, FONTS_DIR, MUSIC_DIR, WHISPER_MODEL
 
 log = logging.getLogger("motionbot.editor")
@@ -77,6 +78,8 @@ class EditOptions:
     photo_mode: str = "overlay"  # overlay = поверх видео, background = фоном за человеком
     photo_source: str = "user"  # user = пришлёт сам, web = поиск в интернете
     photo_files: list = field(default_factory=list)  # [[путь, ключевое слово], ...]
+    photo_style: str = "card"  # card = карточка сверху, top = верхняя половина кадра, full = на весь экран
+    term_images: bool = False  # сам показывать картинку, когда звучит «C++», «Python», «Алматы»...
     # фишки
     remove_fillers: bool = False  # вырезать «э-э», «ну», «короче»
     autozoom: bool = False  # лёгкий наезд камеры на каждой второй фразе
@@ -340,6 +343,58 @@ def auto_photos(base: Path, workdir: Path, opt: EditOptions, on_step, notes: lis
             opt.photo_files.append([str(path), word])
 
 
+def card_for(src: Path, workdir: Path, W: int, H: int, style: str, label: str) -> Path:
+    """Карточка из картинки (скруглённая, с подписью). Делаем один раз на каждую комбинацию."""
+    key = hashlib.md5(json.dumps([str(src), W, H, style, label]).encode()).hexdigest()[:10]
+    out = workdir / "cards" / f"{key}.png"
+    if not out.exists():
+        out.parent.mkdir(exist_ok=True)
+        photo_search.make_card(src, out, W, H, style, label)
+    return out
+
+
+def term_overlays(words: list, workdir: Path, opt: EditOptions, W: int, H: int, start: float, length: float,
+                  overlays: list, on_step, notes: list, use_ai: bool, show: float = 2.0) -> list:
+    """Картинки к словам: звучит «C++» — на 2 секунды появляется его логотип."""
+    if not words:
+        notes.append("🧠 Картинки к словам не добавлены: в видео не распознана речь")
+        return overlays
+    on_step("🧠 Ищу, к каким словам показать картинки...")
+    text = "".join(w[2] for w in words)
+    items = ai_cached(workdir, f"terms{int(use_ai)}", text + _terms_stamp(),
+                      lambda: terms.find_terms(words, use_ai), [])
+    shown, result = [], list(overlays)
+    for t, label, query in items:
+        a = t - start
+        if a < 0 or a > length - 1:
+            continue
+        b = min(a + show, length)
+        clash = [i for i, (_, x, y) in enumerate(result) if a < y + 0.1 and b > x - 0.1]
+        if clash and all(i >= len(overlays) and a - result[i][1] >= 1.2 for i in clash):
+            for i in clash:  # прошлая картинка к слову уже повисела секунду — убираем её раньше
+                result[i] = (result[i][0], result[i][1], a - 0.1)
+        elif clash:
+            continue  # не накладываем на другую картинку
+        on_step(f"🧠 Ищу картинку: {label}")
+        try:
+            path = photo_search.term_image(query, TERMS_CACHE)
+        except Exception as e:
+            log.warning("Картинка для «%s» не найдена: %s", query, e)
+            path = None
+        if path:
+            result.append((card_for(path, workdir, W, H, opt.photo_style, label), a, b))
+            shown.append(label)
+    result.sort(key=lambda x: x[1])
+    notes.append(f"🧠 Картинки к словам: {', '.join(shown)}" if shown else "🧠 Не нашёл, к каким словам показать картинки")
+    return result
+
+
+def _terms_stamp() -> str:
+    """Поменяли terms.txt — ищем слова заново."""
+    return str(int(terms.TERMS_FILE.stat().st_mtime)) if terms.TERMS_FILE.exists() else ""
+
+
+TERMS_CACHE = BASE_DIR / "cache" / "terms"  # найденные картинки к словам, общие для всех видео
 FILLERS = re.compile(r"^(э+|э-э+|эм+|м+|мм+|а-а+|ну|короче|типа|как бы|это самое|вот|ммм|енді|яғни)$", re.IGNORECASE)
 
 
@@ -475,7 +530,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
 
     words = None
     need_words = audio and (opt.subtitles or opt.remove_fillers or opt.smart_cut or opt.sub_keywords
-                            or (opt.hook and not opt.hook_text))
+                            or (opt.hook and not opt.hook_text) or opt.term_images)
     if need_words:
         words = _cached_words(base, workdir, opt, on_step)
     if opt.remove_fillers and words:
@@ -604,7 +659,13 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         n_inputs += 1
         return n_inputs - 1
 
-    overlay_inputs = [add_image(p) for p in photos] if photos and opt.photo_mode == "overlay" else []
+    overlays = []  # (картинка-карточка, когда появляется, когда исчезает)
+    if photos and opt.photo_mode == "overlay":
+        for p, (a, b) in zip(photos, overlay_slots(photo_keys, length, start, words)):
+            overlays.append((card_for(p, workdir, W, H, opt.photo_style, ""), a, b))
+    if opt.term_images:
+        overlays = term_overlays(words or [], workdir, opt, W, H, start, length, overlays, on_step, notes, use_ai)
+    overlay_inputs = [(add_image(card), a, b) for card, a, b in overlays]
     emoji_inputs = [add_image(e[0]) for e in emoji_events]
     music_idx = None
     if music:
@@ -635,16 +696,17 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     if overlay_inputs or emoji_inputs:
         vf += "[base]"
         last = "base"
-    if overlay_inputs:
-        slots = overlay_slots(photo_keys, length, start, words)
-        pw, ph = int(W * 0.72) // 2 * 2, int(H * 0.35) // 2 * 2  # фото не больше трети кадра по высоте
-        for j, (idx, (a, b)) in enumerate(zip(overlay_inputs, slots)):
-            # фото выезжает сверху и плавно появляется
-            vf += (f";[{idx}:v]scale={pw}:{ph}:force_original_aspect_ratio=decrease,pad=iw+12:ih+12:6:6:white,format=rgba,"
-                   f"fade=t=in:st={a:.2f}:d=0.3:alpha=1,fade=t=out:st={max(b - 0.3, a):.2f}:d=0.3:alpha=1[p{j}];"
-                   f"[{last}][p{j}]overlay=(W-w)/2:'H*0.06-max(0,1-(t-{a:.2f})/0.3)*40':"
-                   f"enable='between(t,{a:.2f},{b:.2f})'[o{j}]")
-            last = f"o{j}"
+    for j, (idx, a, b) in enumerate(overlay_inputs):
+        if opt.photo_style == "full":  # на весь экран: быстрое появление и исчезновение
+            fade_in, pos = 0.15, "0:0"
+        elif opt.photo_style == "top":  # верхняя половина: выезжает сверху
+            fade_in, pos = 0.2, f"0:'-h*max(0,1-(t-{a:.2f})/0.3)'"
+        else:  # карточка: выезжает сверху и плавно появляется
+            fade_in, pos = 0.25, f"(W-w)/2:'H*0.05-max(0,1-(t-{a:.2f})/0.25)*50'"
+        vf += (f";[{idx}:v]format=rgba,fade=t=in:st={a:.2f}:d={fade_in}:alpha=1,"
+               f"fade=t=out:st={max(b - 0.2, a):.2f}:d=0.2:alpha=1[p{j}];"
+               f"[{last}][p{j}]overlay={pos}:enable='between(t,{a:.2f},{b:.2f})'[o{j}]")
+        last = f"o{j}"
     if emoji_inputs:
         esize = int(H * 0.075)
         ex, ey = subs.emoji_position(opt, W, H, esize)

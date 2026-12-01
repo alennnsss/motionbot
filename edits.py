@@ -35,7 +35,9 @@ HELP = (
     "• ярче / тёплый цвет / чёрно-белое\n"
     "• убери паузы / убери субтитры\n"
     "• найди фото горы Алматы / убери фото / фото фоном\n"
-    "• караоке / слова выпрыгивают / без анимации / подсветка зелёная / добавь эмодзи\n"
+    "• караоке / плашка на слове / акцент / выезжают / пружинка / размытие / без анимации\n"
+    "• подсветка зелёная / добавь эмодзи\n"
+    "• картинки к словам / убери логотипы / фото на весь экран / фото на пол экрана\n"
     "• заголовок: 3 ошибки новичков / убери заголовок\n"
     "• слайд: Пиши «ХОЧУ» в директ / убери слайд\n"
     "• убери слова-паразиты / добавь зум / убери шум\n"
@@ -84,6 +86,22 @@ def apply_edits(text: str, o: EditOptions) -> list[str]:
         sub_ctx = re.search(SUB_WORDS, t)
 
         # --- новые фишки ---
+        if re.search(r"(картинк\w* к слов|логотип|картинки сам|показывай картинк)", t):
+            o.term_images = not re.search(REMOVE, t)
+            done.append("картинки к словам" if o.term_images else "без картинок к словам")
+            continue
+        if re.search(r"(фото|картинк)", t) and re.search(r"(весь экран|полный экран|на экран)", t):
+            o.photo_style = "full"
+            done.append("картинки на весь экран")
+            continue
+        if re.search(r"(фото|картинк)", t) and re.search(r"(пол экран|полэкран|половин|верхн)", t):
+            o.photo_style = "top"
+            done.append("картинки в верхней половине")
+            continue
+        if re.search(r"(фото|картинк)", t) and re.search(r"карточк", t):
+            o.photo_style = "card"
+            done.append("картинки карточкой")
+            continue
         if re.search(r"(слайд|концовк)", t):
             o.cta = not re.search(REMOVE, t)
             done.append("финальный слайд" if o.cta else "без финального слайда")
@@ -111,6 +129,10 @@ def apply_edits(text: str, o: EditOptions) -> list[str]:
                     done.append(f"цвет подсветки: {color}")
                     break
         anim = ("none" if re.search(r"без анимац", t) else "karaoke" if re.search(r"(караоке|подсвечива)", t)
+                else "boxword" if re.search(r"плашк\w* (на|под) (слов|текущ)", t)
+                else "duo" if re.search(r"(акцент|больш\w* слов\w* внизу|главн\w* слов\w* крупн)", t)
+                else "slide" if re.search(r"(выезжа|снизу вверх)", t) else "bounce" if re.search(r"пружин", t)
+                else "blur" if re.search(r"размыт", t)
                 else "pop" if re.search(r"(выпрыг|прыга)", t) else "typewriter" if re.search(r"(печата|по одному появл)", t)
                 else "fade" if sub_ctx and re.search(r"плавн", t) else None)
         if anim:
