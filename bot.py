@@ -1,8 +1,10 @@
 import asyncio
 import logging
+import re
 import shutil
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.session.aiohttp import AiohttpSession
@@ -12,6 +14,7 @@ from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton, Inl
                            LabeledPrice, Message, PreCheckoutQuery)
 
 import db
+import edits
 import editor
 import plans
 from config import ADMIN_IDS, BOT_TOKEN, LOCAL_API_URL, MAX_DOWNLOAD_MB, MAX_UPLOAD_MB, WORK_DIR, WORKERS
@@ -25,33 +28,72 @@ if not BOT_TOKEN:
 session = AiohttpSession(api=TelegramAPIServer.from_base(LOCAL_API_URL, is_local=True)) if LOCAL_API_URL else None
 bot = Bot(BOT_TOKEN, session=session)
 dp = Dispatcher()
+b = InlineKeyboardButton
 
 
 @dataclass
-class Job:
+class Session:
+    """Последнее видео пользователя: настройки, опрос, папка с исходником (нужна для правок)."""
     user_id: int
     chat_id: int
     file_id: str
     duration: float
+    workdir: Path
     options: editor.EditOptions = field(default_factory=editor.EditOptions)
+    quiz: list = field(default_factory=list)  # оставшиеся вопросы опроса
+    awaiting_music: bool = False  # ждём ссылку или аудиофайл
     use_credit: bool = False
+    has_result: bool = False  # ролик уже был готов, дальше идут правки
+    busy: bool = False
 
 
-pending: dict[int, Job] = {}  # видео, для которых пользователь сейчас выбирает настройки
-queue: asyncio.Queue[Job] = asyncio.Queue()
+sessions: dict[int, Session] = {}
+queue: asyncio.Queue[Session] = asyncio.Queue()
 
 
-# ---------- Клавиатура настроек ----------
+# ---------- Опрос: вопросы, которые задаём после включения опции ----------
+
+def questions_for(option: str) -> list:
+    """Список вопросов: (поле настроек, текст вопроса, [(подпись кнопки, значение), ...])"""
+    if option == "subtitles":
+        return [
+            ("sub_color", "💬 Какого цвета субтитры?",
+             [("⚪ Белый", "white"), ("🟡 Жёлтый", "yellow"), ("🟢 Зелёный", "green"),
+              ("🔵 Голубой", "cyan"), ("🩷 Розовый", "pink"), ("🔴 Красный", "red")]),
+            ("sub_size", "🔠 Какой размер текста?",
+             [("Маленький", "S"), ("Средний", "M"), ("Большой", "L"), ("Огромный", "XL")]),
+            ("sub_pos", "📍 Где разместить субтитры?",
+             [("⬇️ Снизу", "bottom"), ("⏺ По центру", "center"), ("⬆️ Сверху", "top")]),
+            ("sub_style", "🎨 Какой стиль?",
+             [("С обводкой", "outline"), ("На тёмной плашке", "box"), ("КАПСОМ", "caps")]),
+            ("sub_words", "📝 Сколько слов показывать за раз?",
+             [("1 слово (динамично)", 1), ("2–3 слова", 3), ("Целая фраза", 7)]),
+            ("language", "🗣 На каком языке говорят в видео?",
+             [("Определить сам", "auto"), ("Русский", "ru"), ("Қазақша", "kk")]),
+        ]
+    if option == "music":
+        tracks = [(f"🎵 {i}. {p.stem.split(' ', 1)[-1]}", p.name) for i, p in enumerate(editor.music_tracks(), 1)]
+        return [
+            ("music_track", "🎵 Какую музыку поставить?",
+             tracks + [("🎲 Случайную", "random"), ("🔗 Свою: ссылка или файл", "custom")]),
+            ("music_volume", "🔊 Насколько громко?", [("Тихо", "low"), ("Средне", "mid"), ("Громко", "high")]),
+        ]
+    if option == "color":
+        return [("color_preset", "🎨 Какой цвет картинки?",
+                 [("✨ Ярко и сочно", "bright"), ("🌅 Тёплый", "warm"), ("❄️ Холодный", "cold"),
+                  ("🎬 Как в кино", "cinema"), ("⚫ Чёрно-белый", "bw")])]
+    return []
+
+
+# ---------- Клавиатуры ----------
 
 def onoff(flag: bool) -> str:
     return "✅" if flag else "▫️"
 
 
-def options_keyboard(o: editor.EditOptions) -> InlineKeyboardMarkup:
+def main_menu(o: editor.EditOptions) -> InlineKeyboardMarkup:
     aspect = "оригинал" if o.aspect == "orig" else o.aspect
     length = f"до {o.max_len} сек" if o.max_len else "полностью"
-    lang = {"auto": "авто", "ru": "русский", "kk": "қазақша"}[o.language]
-    b = InlineKeyboardButton
     return InlineKeyboardMarkup(inline_keyboard=[
         [b(text=f"{onoff(o.cut_silence)} Убрать паузы", callback_data="opt:cut_silence"),
          b(text=f"{onoff(o.subtitles)} Субтитры", callback_data="opt:subtitles")],
@@ -60,13 +102,43 @@ def options_keyboard(o: editor.EditOptions) -> InlineKeyboardMarkup:
         [b(text=f"{onoff(o.color)} Цветокоррекция", callback_data="opt:color")],
         [b(text=f"📐 Формат: {aspect}", callback_data="cycle:aspect"),
          b(text=f"⏱ Длина: {length}", callback_data="cycle:max_len")],
-        [b(text=f"🗣 Язык речи: {lang}", callback_data="cycle:language")],
         [b(text="▶️ Начать монтаж", callback_data="go"),
          b(text="✖️ Отмена", callback_data="cancel")],
     ])
 
 
-CYCLES = {"aspect": editor.ASPECTS, "max_len": editor.LENGTHS, "language": editor.LANGUAGES}
+CYCLES = {"aspect": editor.ASPECTS, "max_len": editor.LENGTHS}
+MENU_TEXT = "Отметь, что сделать с видео (✅ = включено), и нажми «Начать монтаж».\nПри включении опции я задам пару вопросов."
+
+
+def render(s: Session) -> tuple[str, InlineKeyboardMarkup]:
+    """Что показать сейчас: текущий вопрос опроса или главное меню."""
+    if s.awaiting_music:
+        return ("🔗 Пришли ссылку на звук (TikTok, YouTube, SoundCloud, Instagram) или отправь аудиофайл.",
+                InlineKeyboardMarkup(inline_keyboard=[[b(text="← Выбрать из наших треков", callback_data="music_back")]]))
+    if s.quiz:
+        _, question, answers = s.quiz[0]
+        buttons = [b(text=label, callback_data=f"ans:{i}") for i, (label, _) in enumerate(answers)]
+        rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+        rows.append([b(text="Пропустить ➡️", callback_data="ans:skip")])
+        return question, InlineKeyboardMarkup(inline_keyboard=rows)
+    return MENU_TEXT, main_menu(s.options)
+
+
+def result_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [b(text="✏️ Внести правки", callback_data="edit_help"),
+         b(text="⚙️ Настройки", callback_data="settings")],
+    ])
+
+
+async def show(call: CallbackQuery, s: Session):
+    text, kb = render(s)
+    try:
+        await call.message.edit_text(text, reply_markup=kb)
+    except Exception as e:
+        if "not modified" not in str(e):  # сообщение нельзя редактировать — шлём новое
+            await bot.send_message(s.chat_id, text, reply_markup=kb)
 
 
 # ---------- Команды ----------
@@ -79,8 +151,8 @@ async def cmd_start(message: Message):
         "✂️ уберу паузы и тишину\n"
         "💬 добавлю субтитры (русский и казахский)\n"
         "📐 сделаю вертикальный формат 9:16\n"
-        "🎵 добавлю музыку, 🎨 цвет, ✨ плавное начало и конец\n\n"
-        f"Бесплатно: {plans.FREE_DAILY} видео в день до {plans.FREE_MAX_SEC} секунд.\n"
+        "🎵 добавлю музыку (нашу или твою по ссылке), 🎨 цвет, ✨ плавное начало и конец\n\n"
+        "А потом можно просто написать правки: «субтитры больше», «убери музыку», «обрежь первые 3 сек».\n\n"
         "Тарифы: /plans  ·  Мой тариф: /me"
     )
 
@@ -165,7 +237,13 @@ async def on_paid(message: Message):
     await message.answer(f"Спасибо! «{p['title']}» активирован. Отправляй видео 🎬")
 
 
-# ---------- Приём видео ----------
+# ---------- Приём видео и настройки ----------
+
+def new_workdir() -> Path:
+    path = WORK_DIR / uuid.uuid4().hex
+    path.mkdir(parents=True)
+    return path
+
 
 @dp.message(F.video | (F.document & F.document.mime_type.startswith("video/")))
 async def on_video(message: Message):
@@ -184,67 +262,213 @@ async def on_video(message: Message):
         await message.answer(reason)
         return
 
-    job = Job(user_id=message.from_user.id, chat_id=message.chat.id, file_id=media.file_id, duration=duration)
-    pending[job.user_id] = job
-    await message.answer("Отметь, что сделать с видео (✅ = включено), и нажми «Начать монтаж»:",
-                         reply_markup=options_keyboard(job.options))
+    old = sessions.get(message.from_user.id)
+    if old and old.busy:
+        await message.answer("Подожди, я ещё монтирую прошлое видео 🙂")
+        return
+    if old:
+        shutil.rmtree(old.workdir, ignore_errors=True)
+
+    s = Session(user_id=message.from_user.id, chat_id=message.chat.id, file_id=media.file_id,
+                duration=duration, workdir=new_workdir())
+    sessions[s.user_id] = s
+    text, kb = render(s)
+    await message.answer(text, reply_markup=kb)
+
+
+def get_session(call: CallbackQuery) -> Session | None:
+    return sessions.get(call.from_user.id)
 
 
 @dp.callback_query(F.data.startswith(("opt:", "cycle:")))
 async def on_option(call: CallbackQuery):
-    job = pending.get(call.from_user.id)
-    if not job:
+    s = get_session(call)
+    if not s:
         await call.answer("Сначала отправь видео", show_alert=True)
         return
     kind, name = call.data.split(":", 1)
-    o = job.options
+    o = s.options
     if kind == "opt":
         setattr(o, name, not getattr(o, name))
+        if getattr(o, name):
+            s.quiz = questions_for(name)  # включили опцию — задаём вопросы
     else:
         values = CYCLES[name]
         setattr(o, name, values[(values.index(getattr(o, name)) + 1) % len(values)])
-    if name == "music" and o.music and not editor.pick_music():
-        o.music = False
-        await call.answer("В папке music нет треков, добавь mp3 файлы", show_alert=True)
+    await show(call, s)
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("ans:"))
+async def on_answer(call: CallbackQuery):
+    s = get_session(call)
+    if not s or not s.quiz:
+        await call.answer()
         return
-    await call.message.edit_reply_markup(reply_markup=options_keyboard(o))
+    field_name, _, answers = s.quiz.pop(0)
+    choice = call.data.split(":", 1)[1]
+    if choice != "skip":
+        value = answers[int(choice)][1]
+        setattr(s.options, field_name, value)
+        if field_name == "music_track" and value == "custom":
+            s.awaiting_music = True
+    await show(call, s)
+    await call.answer()
+
+
+@dp.callback_query(F.data == "music_back")
+async def on_music_back(call: CallbackQuery):
+    s = get_session(call)
+    if not s:
+        await call.answer()
+        return
+    s.awaiting_music = False
+    s.options.music_track = "random"
+    s.quiz = questions_for("music")
+    await show(call, s)
     await call.answer()
 
 
 @dp.callback_query(F.data == "cancel")
 async def on_cancel(call: CallbackQuery):
-    pending.pop(call.from_user.id, None)
+    s = sessions.pop(call.from_user.id, None)
+    if s and not s.busy:
+        shutil.rmtree(s.workdir, ignore_errors=True)
     await call.message.edit_text("Отменено. Можешь отправить другое видео.")
 
 
 @dp.callback_query(F.data == "go")
 async def on_go(call: CallbackQuery):
-    job = pending.pop(call.from_user.id, None)
-    if not job:
+    s = get_session(call)
+    if not s:
         await call.answer("Сначала отправь видео", show_alert=True)
         return
-    o = job.options
+    if s.busy:
+        await call.answer("Уже монтирую, подожди 🙂", show_alert=True)
+        return
+    o = s.options
     if not (o.cut_silence or o.subtitles or o.music or o.fades or o.color or o.aspect != "orig" or o.max_len):
-        pending[job.user_id] = job
         await call.answer("Ничего не выбрано. Отметь хотя бы одну опцию.", show_alert=True)
         return
-    ok, reason, use_credit = db.check_quota(job.user_id, job.duration)
-    if not ok:
-        await call.message.edit_text(reason)
+    await call.message.edit_text("⏳ Принято!")
+    await start_job(s)
+
+
+async def start_job(s: Session):
+    """Ставит видео в очередь. Первый монтаж списывает попытку, правки бесплатные."""
+    if not s.has_result:
+        ok, reason, use_credit = db.check_quota(s.user_id, s.duration)
+        if not ok:
+            await bot.send_message(s.chat_id, reason)
+            return
+        s.use_credit = use_credit
+        db.consume(s.user_id, use_credit)
+    s.busy = True
+    await queue.put(s)
+    await bot.send_message(s.chat_id, f"⏳ Видео в очереди (место: {queue.qsize()}). Пришлю, когда будет готово.")
+
+
+# ---------- После готового ролика: правки ----------
+
+@dp.callback_query(F.data == "edit_help")
+async def on_edit_help(call: CallbackQuery):
+    await call.message.answer(edits.HELP)
+    await call.answer()
+
+
+@dp.callback_query(F.data == "settings")
+async def on_settings(call: CallbackQuery):
+    s = get_session(call)
+    if not s:
+        await call.answer("Видео уже удалено, отправь его заново", show_alert=True)
         return
-    job.use_credit = use_credit
-    db.consume(job.user_id, use_credit)
-    await queue.put(job)
-    await call.message.edit_text(f"⏳ Видео в очереди (место: {queue.qsize()}). Пришлю, когда будет готово.")
+    s.quiz, s.awaiting_music = [], False
+    text, kb = render(s)
+    await call.message.answer(text, reply_markup=kb)
+    await call.answer()
+
+
+# ---------- Своя музыка: ссылка или аудиофайл ----------
+
+URL_RE = re.compile(r"https?://\S+")
+
+
+async def set_custom_music(message: Message, s: Session, path: Path):
+    s.options.music, s.options.music_track, s.options.custom_music = True, "custom", str(path)
+    s.awaiting_music = False
+    if s.has_result and not s.quiz:
+        await message.answer("✅ Звук получен, перемонтирую с ним...")
+        await start_job(s)
+        return
+    await message.answer("✅ Звук получен.")
+    text, kb = render(s)
+    await message.answer(text, reply_markup=kb)
+
+
+@dp.message(F.audio | F.voice | (F.document & F.document.mime_type.startswith("audio/")))
+async def on_audio(message: Message):
+    s = sessions.get(message.from_user.id)
+    if not s:
+        await message.answer("Сначала отправь видео, потом звук для него.")
+        return
+    media = message.audio or message.voice or message.document
+    if (media.file_size or 0) / 1024 / 1024 > MAX_DOWNLOAD_MB:
+        await message.answer(f"Аудиофайл больше {MAX_DOWNLOAD_MB} МБ, Telegram не даст его скачать. Пришли ссылку.")
+        return
+    for old in s.workdir.glob("custom_music.*"):
+        old.unlink()
+    ext = Path(getattr(media, "file_name", None) or "a.ogg").suffix or ".ogg"
+    path = s.workdir / f"custom_music{ext}"
+    await bot.download(media.file_id, destination=path)
+    await set_custom_music(message, s, path)
+
+
+@dp.message(F.text & ~F.text.startswith("/"))
+async def on_text(message: Message):
+    s = sessions.get(message.from_user.id)
+    if not s:
+        await message.answer("Отправь мне видео, и я его смонтирую 🎬\nПодробнее: /start")
+        return
+
+    url = URL_RE.search(message.text)
+    if s.awaiting_music or (url and "музык" in message.text.lower()):
+        if not url:
+            await message.answer("Это не похоже на ссылку. Пришли ссылку на звук или аудиофайл.")
+            return
+        status = await message.answer("⬇️ Скачиваю звук...")
+        try:
+            path = await asyncio.to_thread(editor.download_audio_link, url.group(0), s.workdir)
+        except Exception as e:
+            log.exception("Не удалось скачать звук")
+            await status.edit_text(f"😔 Не получилось скачать звук по этой ссылке. Попробуй другую или пришли файл.\n"
+                                   f"Причина: {str(e)[:200]}")
+            return
+        await status.delete()
+        await set_custom_music(message, s, path)
+        return
+
+    if s.busy:
+        await message.answer("Подожди, я ещё монтирую 🙂 Правки можно написать после.")
+        return
+
+    done = edits.apply_edits(message.text, s.options)
+    if not done:
+        await message.answer("Не понял правку 🤔\n\n" + edits.HELP)
+        return
+    if not s.has_result:
+        # правки до первого монтажа — просто обновляем настройки
+        text, kb = render(s)
+        await message.answer("Учёл: " + ", ".join(done) + ".\n\n" + text, reply_markup=kb)
+        return
+    await message.answer("Понял: " + ", ".join(done) + ". Перемонтирую...")
+    await start_job(s)
 
 
 # ---------- Обработка очереди ----------
 
-async def handle_job(job: Job):
-    workdir = WORK_DIR / uuid.uuid4().hex
-    workdir.mkdir(parents=True)
-    status = await bot.send_message(job.chat_id, "⬇️ Скачиваю видео...")
-    log.info("Задача: user=%s, опции=%s", job.user_id, job.options)
+async def handle_job(s: Session):
+    status = await bot.send_message(s.chat_id, "⬇️ Скачиваю видео...")
+    log.info("Задача: user=%s, опции=%s", s.user_id, s.options)
     loop = asyncio.get_running_loop()
 
     async def set_status(text: str):
@@ -258,32 +482,36 @@ async def handle_job(job: Job):
         asyncio.run_coroutine_threadsafe(set_status(text), loop)
 
     try:
-        src = workdir / "input.mp4"
-        await bot.download(job.file_id, destination=src)
-        result, notes = await asyncio.to_thread(editor.process, src, workdir, job.options, on_step)
+        src = s.workdir / "input.mp4"
+        if not src.exists():
+            await bot.download(s.file_id, destination=src)
+        result, notes = await asyncio.to_thread(editor.process, src, s.workdir, s.options, on_step)
 
         size_mb = result.stat().st_size / 1024 / 1024
         if size_mb > MAX_UPLOAD_MB:
             raise RuntimeError(f"Готовое видео {size_mb:.0f} МБ, это больше лимита Telegram ({MAX_UPLOAD_MB} МБ)")
 
-        await status.edit_text("📤 Отправляю...")
-        await bot.send_video(job.chat_id, FSInputFile(result), caption="\n".join(["Готово ✅", *notes]),
-                             supports_streaming=True)
+        await set_status("📤 Отправляю...")
+        caption = "\n".join(["Готово ✅", *notes, "", "Хочешь что-то поменять? Просто напиши, например: «субтитры больше»"])
+        await bot.send_video(s.chat_id, FSInputFile(result), caption=caption[:1000],
+                             supports_streaming=True, reply_markup=result_keyboard())
+        s.has_result = True
         await status.delete()
     except Exception as e:
         log.exception("Ошибка обработки видео")
-        db.refund(job.user_id, job.use_credit)
-        await bot.send_message(job.chat_id, "😔 Не получилось обработать видео. Попытка не списана, "
-                                            f"попробуй ещё раз.\n\nПричина: {str(e)[:300]}")
+        if not s.has_result:
+            db.refund(s.user_id, s.use_credit)
+        await bot.send_message(s.chat_id, "😔 Не получилось обработать видео. Попытка не списана, "
+                                          f"попробуй ещё раз.\n\nПричина: {str(e)[:300]}")
     finally:
-        shutil.rmtree(workdir, ignore_errors=True)
+        s.busy = False
 
 
 async def worker():
     while True:
-        job = await queue.get()
+        s = await queue.get()
         try:
-            await handle_job(job)
+            await handle_job(s)
         finally:
             queue.task_done()
 
@@ -294,6 +522,8 @@ async def main():
     log.info("ffmpeg: %s", editor.FFMPEG)
     if not editor.has_subtitles_filter():
         log.warning("В ffmpeg нет фильтра subtitles (libass): субтитры работать не будут. На macOS: brew install ffmpeg-full")
+    log.info("Треков в папке music: %d", len(editor.music_tracks()))
+    shutil.rmtree(WORK_DIR, ignore_errors=True)  # старые временные файлы после прошлого запуска
     WORK_DIR.mkdir(exist_ok=True)
     for _ in range(WORKERS):
         asyncio.create_task(worker())

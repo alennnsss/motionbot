@@ -1,10 +1,11 @@
 """Монтаж видео: ffmpeg + faster-whisper. Все функции синхронные, бот вызывает их в отдельном потоке."""
 
+import json
 import logging
 import random
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from config import FFMPEG, FFPROBE, MUSIC_DIR, WHISPER_MODEL
@@ -15,7 +16,23 @@ log = logging.getLogger("motionbot.editor")
 SIZES = {"9:16": (720, 1280), "1:1": (720, 720), "4:5": (720, 900)}
 ASPECTS = ["9:16", "1:1", "4:5", "orig"]
 LENGTHS = [0, 60, 30, 15]  # 0 = не обрезать
-LANGUAGES = ["auto", "ru", "kk"]
+
+# Субтитры. Цвета в формате ASS: &H00BBGGRR
+SUB_COLORS = {"white": "&H00FFFFFF", "yellow": "&H0000FFFF", "green": "&H0000FF66", "cyan": "&H00FFFF00",
+              "pink": "&H00FF66FF", "red": "&H003232FF"}
+SUB_SIZES = {"S": 11, "M": 14, "L": 18, "XL": 22}
+# (Alignment, MarginV). ffmpeg для .srt берёт старую нумерацию SSA: 2 = низ, 10 = центр, 6 = верх
+SUB_POSITIONS = {"bottom": (2, 45), "center": (10, 0), "top": (6, 45)}
+
+COLOR_PRESETS = {
+    "bright": "eq=contrast=1.08:saturation=1.3:brightness=0.02,unsharp=5:5:0.5",
+    "warm": "colorbalance=rs=0.08:gs=0.02:bs=-0.08,eq=saturation=1.15",
+    "cold": "colorbalance=rs=-0.06:bs=0.08,eq=saturation=1.05",
+    "cinema": "eq=contrast=1.15:saturation=0.9,colorbalance=rs=0.05:bs=-0.04:rh=-0.03:bh=0.05",
+    "bw": "hue=s=0,eq=contrast=1.12",
+}
+MUSIC_VOLUME = {"low": 0.08, "mid": 0.15, "high": 0.3}  # громкость музыки под голосом
+AUDIO_EXT = {".mp3", ".m4a", ".wav", ".ogg", ".opus", ".aac", ".webm", ".mp4", ".flac"}
 
 
 @dataclass
@@ -29,6 +46,22 @@ class EditOptions:
     aspect: str = "orig"
     max_len: int = 0
     language: str = "auto"
+    # настройки субтитров
+    sub_color: str = "white"
+    sub_size: str = "M"
+    sub_pos: str = "bottom"
+    sub_style: str = "outline"  # outline / box / caps
+    sub_words: int = 3
+    replacements: list = field(default_factory=list)  # [(было, стало)] — исправления слов в субтитрах
+    # музыка
+    music_track: str = "random"  # имя файла из music/, "random" или "custom"
+    music_volume: str = "mid"
+    custom_music: str = ""  # путь к звуку, который прислал клиент
+    # цвет
+    color_preset: str = "bright"
+    # обрезка
+    trim_start: float = 0
+    trim_end: float = 0
 
 
 def run(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
@@ -46,6 +79,12 @@ def get_duration(path: Path) -> float:
 def has_audio(path: Path) -> bool:
     out = run([FFPROBE, "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", str(path)])
     return bool(out.stdout.strip())
+
+
+def has_subtitles_filter() -> bool:
+    """Есть ли в ffmpeg фильтр subtitles (нужна библиотека libass)."""
+    out = run([FFMPEG, "-hide_banner", "-filters"])
+    return re.search(r"\ssubtitles\s", out.stdout) is not None
 
 
 # ---------- 1. Вырезание пауз ----------
@@ -86,14 +125,6 @@ def cut_segments(src: Path, dst: Path, segments: list[tuple[float, float]]):
 _whisper = None
 
 
-def _fmt_time(t: float) -> str:
-    ms = int(round(t * 1000))
-    h, ms = divmod(ms, 3_600_000)
-    m, ms = divmod(ms, 60_000)
-    s, ms = divmod(ms, 1000)
-    return f"{h:02}:{m:02}:{s:02},{ms:03}"
-
-
 def load_audio(path: Path):
     """Достаём звук через ffmpeg (16 кГц, моно) сами, а не через PyAV:
     у новых версий PyAV faster-whisper падает с ошибкой про metadata_errors."""
@@ -106,8 +137,8 @@ def load_audio(path: Path):
     return np.frombuffer(out.stdout, np.int16).astype(np.float32) / 32768.0
 
 
-def make_srt(path: Path, srt_path: Path, language: str, words_per_line: int = 4) -> int:
-    """Распознаёт речь и пишет короткие субтитры (по 3-4 слова, как в Reels). Возвращает число строк."""
+def transcribe(path: Path, language: str) -> list[list]:
+    """Распознаёт речь. Возвращает слова: [[начало, конец, "слово"], ...]"""
     global _whisper
     from faster_whisper import WhisperModel  # импорт тут, чтобы бот стартовал быстро
 
@@ -125,10 +156,29 @@ def make_srt(path: Path, srt_path: Path, language: str, words_per_line: int = 4)
         words = [w for seg in segments for w in (seg.words or [])]
     log.info("Whisper: язык=%s (%.0f%%), слов=%d, текст: %s", info.language, info.language_probability * 100,
              len(words), "".join(w.word for w in words)[:300])
+    return [[w.start, w.end, w.word] for w in words]
 
+
+def _fmt_time(t: float) -> str:
+    ms = int(round(max(t, 0) * 1000))
+    h, ms = divmod(ms, 3_600_000)
+    m, ms = divmod(ms, 60_000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02}:{m:02}:{s:02},{ms:03}"
+
+
+def apply_replacements(text: str, replacements: list) -> str:
+    for old, new in replacements:
+        text = re.sub(re.escape(old), new, text, flags=re.IGNORECASE)
+    return text
+
+
+def write_srt(words: list, srt_path: Path, opt: EditOptions, start: float, end: float) -> int:
+    """Пишет .srt из слов, сдвигая время на start (если обрезали начало). Возвращает число строк."""
+    words = [w for w in words if w[0] >= start - 0.05 and w[0] < end]
     lines, chunk = [], []
     for w in words:
-        if chunk and (len(chunk) >= words_per_line or w.start - chunk[-1].end > 0.7):
+        if chunk and (len(chunk) >= opt.sub_words or w[0] - chunk[-1][1] > 0.7):
             lines.append(chunk)
             chunk = []
         chunk.append(w)
@@ -137,74 +187,144 @@ def make_srt(path: Path, srt_path: Path, language: str, words_per_line: int = 4)
 
     with open(srt_path, "w", encoding="utf-8") as f:
         for i, chunk in enumerate(lines, 1):
-            text = "".join(w.word for w in chunk).strip()
-            f.write(f"{i}\n{_fmt_time(chunk[0].start)} --> {_fmt_time(chunk[-1].end)}\n{text}\n\n")
+            text = apply_replacements("".join(w[2] for w in chunk).strip(), opt.replacements)
+            if opt.sub_style == "caps":
+                text = text.upper()
+            f.write(f"{i}\n{_fmt_time(chunk[0][0] - start)} --> {_fmt_time(min(chunk[-1][1], end) - start)}\n{text}\n\n")
     return len(lines)
+
+
+def subtitle_style(opt: EditOptions) -> str:
+    align, margin = SUB_POSITIONS[opt.sub_pos]
+    style = [f"FontName=Arial", f"FontSize={SUB_SIZES[opt.sub_size]}", "Bold=1",
+             f"PrimaryColour={SUB_COLORS[opt.sub_color]}", f"Alignment={align}", f"MarginV={margin}"]
+    if opt.sub_style == "box":
+        style += ["BorderStyle=3", "OutlineColour=&H60000000", "Outline=6", "Shadow=0"]
+    else:
+        style += ["BorderStyle=1", "OutlineColour=&H00000000", "Outline=2", "Shadow=1"]
+    return ",".join(style)
 
 
 # ---------- 3. Музыка ----------
 
-def pick_music() -> Path | None:
-    tracks = [p for p in MUSIC_DIR.glob("*") if p.suffix.lower() in {".mp3", ".m4a", ".wav", ".ogg"}]
+def music_tracks() -> list[Path]:
+    return sorted(p for p in MUSIC_DIR.glob("*") if p.suffix.lower() in AUDIO_EXT)
+
+
+def pick_music(opt: EditOptions) -> Path | None:
+    if opt.music_track == "custom":
+        return Path(opt.custom_music) if opt.custom_music and Path(opt.custom_music).exists() else None
+    tracks = music_tracks()
+    chosen = [t for t in tracks if t.name == opt.music_track]
+    if chosen:
+        return chosen[0]
     return random.choice(tracks) if tracks else None
 
 
-def has_subtitles_filter() -> bool:
-    """Есть ли в ffmpeg фильтр subtitles (нужна библиотека libass)."""
-    out = run([FFMPEG, "-hide_banner", "-filters"])
-    return re.search(r"\ssubtitles\s", out.stdout) is not None
+def download_audio_link(url: str, workdir: Path) -> Path:
+    """Скачивает звук по ссылке (TikTok, YouTube, SoundCloud, Instagram...) через yt-dlp."""
+    import yt_dlp
+
+    for old in workdir.glob("custom_music.*"):
+        old.unlink()
+    opts = {
+        "format": "bestaudio/best",
+        "outtmpl": str(workdir / "custom_music.%(ext)s"),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "max_filesize": 100 * 1024 * 1024,
+        "ffmpeg_location": str(Path(FFMPEG).parent) if "/" in FFMPEG or "\\" in FFMPEG else None,
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        if info.get("duration") and info["duration"] > 20 * 60:
+            raise RuntimeError("Звук длиннее 20 минут")
+    files = list(workdir.glob("custom_music.*"))
+    if not files:
+        raise RuntimeError("Не получилось скачать звук по ссылке")
+    return files[0]
 
 
 # ---------- Главная функция ----------
 
-def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: None) -> tuple[Path, list[str]]:
-    """Возвращает путь к готовому видео и отчёт для пользователя (что сделано)."""
-    notes = []
-    base = src
-    duration = get_duration(src)
-    audio = has_audio(src)
-    log.info("Монтаж: %s, длина=%.1f сек, звук=%s, опции=%s", src.name, duration, audio, opt)
-
-    if opt.cut_silence and audio:
-        on_step("✂️ Убираю паузы...")
+def _cached_cut(src: Path, workdir: Path, duration: float, notes: list) -> Path:
+    cut = workdir / "cut.mp4"
+    info = workdir / "cut.json"
+    if not info.exists():
         segments = find_speech(src, duration)
         kept = sum(e - s for s, e in segments)
         log.info("Паузы: кусков с речью=%d, остаётся %.1f из %.1f сек", len(segments), kept, duration)
+        removed = 0
         if segments and kept < duration - 0.5:
-            base = workdir / "cut.mp4"
-            cut_segments(src, base, segments)
-            new_duration = get_duration(base)
-            notes.append(f"✂️ Убрано пауз: {duration - new_duration:.1f} сек")
-            duration = new_duration
-        else:
-            notes.append("✂️ Пауз не найдено")
+            cut_segments(src, cut, segments)
+            removed = duration - get_duration(cut)
+        info.write_text(json.dumps({"removed": removed}))
+    removed = json.loads(info.read_text())["removed"]
+    notes.append(f"✂️ Убрано пауз: {removed:.1f} сек" if removed else "✂️ Пауз не найдено")
+    return cut if cut.exists() else src
 
-    if opt.max_len and duration > opt.max_len:
-        duration = float(opt.max_len)
+
+def _cached_words(base: Path, workdir: Path, opt: EditOptions, on_step) -> list:
+    cache = workdir / f"words_{base.stem}_{opt.language}.json"
+    if cache.exists():
+        return json.loads(cache.read_text(encoding="utf-8"))
+    on_step("💬 Распознаю речь для субтитров...")
+    words = transcribe(base, opt.language)
+    cache.write_text(json.dumps(words, ensure_ascii=False), encoding="utf-8")
+    return words
+
+
+def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: None) -> tuple[Path, list[str]]:
+    """Монтирует видео. src и промежуточные файлы в workdir переиспользуются при правках.
+    Возвращает путь к готовому видео и отчёт для пользователя (что сделано)."""
+    notes = []
+    duration = get_duration(src)
+    audio = has_audio(src)
+    log.info("Монтаж: %s, длина=%.1f сек, звук=%s, опции=%s", src.name, duration, audio, asdict(opt))
+
+    base = src
+    if opt.cut_silence and audio:
+        on_step("✂️ Убираю паузы...")
+        base = _cached_cut(src, workdir, duration, notes)
+        duration = get_duration(base)
+
+    # обрезка: сначала начало/конец, потом максимальная длина
+    start = min(opt.trim_start, duration)
+    end = max(duration - opt.trim_end, start)
+    if opt.max_len:
+        end = min(end, start + opt.max_len)
+    length = end - start
+    if length < 1:
+        raise RuntimeError("После обрезки от видео почти ничего не осталось")
+    if opt.trim_start or opt.trim_end or (opt.max_len and length < duration):
+        notes.append(f"⏱ Длина: {length:.1f} сек")
 
     subs = False
     if opt.subtitles:
         if not audio:
             notes.append("Субтитры не добавлены: в видео нет звуковой дорожки.")
         elif not has_subtitles_filter():
-            raise RuntimeError("В ffmpeg нет фильтра subtitles (нужен libass). Переустанови ffmpeg, см. README.")
+            raise RuntimeError("В ffmpeg нет фильтра subtitles (нужен libass). На macOS: brew install ffmpeg-full")
         else:
-            on_step("💬 Распознаю речь для субтитров...")
-            lines = make_srt(base, workdir / "subs.srt", opt.language)
+            words = _cached_words(base, workdir, opt, on_step)
+            lines = write_srt(words, workdir / "subs.srt", opt, start, end)
             subs = lines > 0
             if subs:
                 notes.append(f"💬 Субтитры: {lines} строк")
             else:
-                notes.append("Субтитры не добавлены: не удалось распознать речь. Попробуй выбрать язык кнопкой «🗣 Язык речи».")
+                notes.append("Субтитры не добавлены: не удалось распознать речь. Попробуй выбрать язык.")
 
     on_step("🎬 Собираю итоговое видео...")
-    music = pick_music() if opt.music else None
+    music = pick_music(opt) if opt.music else None
+    if opt.music and not music:
+        notes.append("Музыка не добавлена: трек не найден.")
     if opt.aspect in SIZES:
         notes.append(f"📐 Формат {opt.aspect}")
     if opt.color:
         notes.append("🎨 Цветокоррекция")
     if music:
-        notes.append(f"🎵 Музыка: {music.name}")
+        notes.append(f"🎵 Музыка: {'твой звук' if opt.music_track == 'custom' else music.stem}")
 
     # --- видео ---
     if opt.aspect in SIZES:
@@ -217,35 +337,39 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     else:
         vf = "[0:v]scale=-2:'min(1280,ih)'"
     if opt.color:
-        vf += ",eq=contrast=1.08:saturation=1.3:brightness=0.02,unsharp=5:5:0.5"
+        vf += "," + COLOR_PRESETS.get(opt.color_preset, COLOR_PRESETS["bright"])
     if subs:
-        style = "FontName=Arial,FontSize=14,Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Shadow=1,Alignment=2,MarginV=50"
-        vf += f",subtitles=subs.srt:force_style='{style}'"
+        vf += f",subtitles=subs.srt:force_style='{subtitle_style(opt)}'"
     if opt.fades:
-        vf += f",fade=t=in:st=0:d=0.5,fade=t=out:st={max(duration - 0.5, 0):.2f}:d=0.5"
+        vf += f",fade=t=in:st=0:d=0.5,fade=t=out:st={max(length - 0.5, 0):.2f}:d=0.5"
     vf += ",setsar=1,format=yuv420p[v]"
 
     # --- звук ---
-    inputs = ["-i", str(base.resolve())]
+    # -ss/-t перед -i: ffmpeg берёт только нужный кусок, и время в нём начинается с 0 (как в subs.srt)
+    inputs = ["-ss", f"{start:.3f}", "-t", f"{length:.3f}", "-i", str(base.resolve())]
     af = ""
+    music_fx = f"afade=t=in:st=0:d=0.5,afade=t=out:st={max(length - 1.5, 0):.2f}:d=1.5"
     if music:
         inputs += ["-stream_loop", "-1", "-i", str(music.resolve())]
     if audio:
         af = "[0:a]anull"
         if opt.fades:
-            af += f",afade=t=in:st=0:d=0.5,afade=t=out:st={max(duration - 0.5, 0):.2f}:d=0.5"
+            af += f",afade=t=in:st=0:d=0.5,afade=t=out:st={max(length - 0.5, 0):.2f}:d=0.5"
         if music:
-            af += "[voice];[1:a]volume=0.15[m];[voice][m]amix=inputs=2:duration=first:normalize=0"
+            vol = MUSIC_VOLUME.get(opt.music_volume, 0.15)
+            af += (f"[voice];[1:a]volume={vol},{music_fx}[m];"
+                   f"[voice][m]amix=inputs=2:duration=first:normalize=0")
         af += "[aout]"
     elif music:
-        af = f"[1:a]volume=0.5,afade=t=out:st={max(duration - 1, 0):.2f}:d=1[aout]"
+        vol = MUSIC_VOLUME.get(opt.music_volume, 0.15) * 4
+        af = f"[1:a]volume={vol},{music_fx}[aout]"
 
     graph = vf + (";" + af if af else "")
     out = workdir / "result.mp4"
     cmd = [FFMPEG, "-y", *inputs, "-filter_complex", graph, "-map", "[v]"]
     if af:
         cmd += ["-map", "[aout]", "-c:a", "aac", "-b:a", "128k"]
-    cmd += ["-t", f"{duration:.2f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
+    cmd += ["-t", f"{length:.3f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
             "-movflags", "+faststart", out.name]
     log.info("ffmpeg: %s", " ".join(cmd))
     run(cmd, cwd=workdir)  # cwd нужен, чтобы фильтр subtitles нашёл subs.srt (на Windows иначе проблемы с путями)
