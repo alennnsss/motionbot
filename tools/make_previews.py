@@ -1,9 +1,13 @@
 """Рисует картинки-примеры шрифтов и цветов субтитров (их бот отправляет в опросе).
 
-Запуск: python tools/make_previews.py  (нужен Pillow: pip install pillow)
+Запуск: python tools/make_previews.py  (нужен Pillow: pip install pillow и ffmpeg с libass)
 """
 
+import os
+import subprocess
 import sys
+import tempfile
+from types import SimpleNamespace
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -11,6 +15,8 @@ from PIL import Image, ImageDraw, ImageFont
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from styles import COLORS, FONTS  # noqa: E402
+import subs  # noqa: E402
+from config import FFMPEG  # noqa: E402
 
 SAMPLE = "Сәлем, Қазақстан! 2026"
 OUT = ROOT / "previews"
@@ -47,8 +53,39 @@ def colors_preview():
     img.save(OUT / "colors.png")
 
 
+def styles_preview():
+    """Готовые стили: рисуем настоящими субтитрами через ffmpeg, как в итоговом видео."""
+    cell_w, cell_h, cols = 480, 220, 2
+    frame_h = cell_w * 16 // 9  # размер текста как в вертикальном ролике
+    keys = list(subs.PRESETS)
+    rows = (len(keys) + cols - 1) // cols
+    img = Image.new("RGB", (cols * cell_w, rows * (cell_h + 44)), (24, 24, 28))
+    d = ImageDraw.Draw(img)
+    label = ImageFont.truetype(str(ROOT / "fonts" / FONTS[0][2]), 26)
+    words = [[0, 1, "Привет,"], [1, 2, "я"], [2, 3, "Магжан"]]
+    with tempfile.TemporaryDirectory() as tmp:
+        for i, key in enumerate(keys):
+            title, preset = subs.PRESETS[key]
+            opt = SimpleNamespace(**preset)
+            opt.sub_pos = "center"
+            lines = [words] if opt.sub_words > 1 else [[words[2]]]
+            subs.write_ass(Path(tmp, "s.ass"), lines, opt, cell_w, frame_h, {(0, 0): True} if len(lines[0]) > 1 else {})
+            png = Path(tmp, f"{key}.png")
+            fonts = os.path.relpath(ROOT / "fonts", tmp)
+            subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                            f"gradients=s={cell_w}x{frame_h}:c0=0x3a5f7a:c1=0xa08060:d=3", "-ss", "2.5",
+                            "-vf", f"subtitles=s.ass:fontsdir={fonts},crop={cell_w}:{cell_h}", "-frames:v", "1", png.name],
+                           cwd=tmp, check=True)
+            x, y = (i % cols) * cell_w, (i // cols) * (cell_h + 44)
+            img.paste(Image.open(png), (x, y))
+            d.text((x + cell_w // 2, y + cell_h + 22), f"{i + 1}. {title.split(" ", 1)[1]}", font=label,
+                   fill=(235, 235, 240), anchor="mm")
+    img.save(OUT / "styles.png")
+
+
 if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)
     fonts_preview()
     colors_preview()
+    styles_preview()
     print("Готово:", OUT)

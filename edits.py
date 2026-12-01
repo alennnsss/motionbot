@@ -34,7 +34,12 @@ HELP = (
     "• сделай квадрат / вертикально 9:16\n"
     "• ярче / тёплый цвет / чёрно-белое\n"
     "• убери паузы / убери субтитры\n"
-    "• найди фото горы Алматы / убери фото / фото фоном\n\n"
+    "• найди фото горы Алматы / убери фото / фото фоном\n"
+    "• караоке / слова выпрыгивают / без анимации / подсветка зелёная / добавь эмодзи\n"
+    "• заголовок: 3 ошибки новичков / убери заголовок\n"
+    "• слайд: Пиши «ХОЧУ» в директ / убери слайд\n"
+    "• убери слова-паразиты / добавь зум / убери шум\n"
+    "• пришли ссылку на сайт — возьму с него информацию\n\n"
     "Можно несколько правок сразу, каждую с новой строки."
 )
 
@@ -64,7 +69,53 @@ def apply_edits(text: str, o: EditOptions) -> list[str]:
             done.append(f"заменю «{m.group(1)}» на «{m.group(2)}» в субтитрах")
             continue
 
+        # свой текст финального слайда и заголовка: «слайд: Звони сейчас», «заголовок: 3 ошибки новичков»
+        m = re.search(r"(?:финальн\w*\s+)?(?:слайд\w*|в конце напиши)\s*[:—-]\s*(.+)$", part.strip(), re.IGNORECASE)
+        if m:
+            o.cta, o.cta_text = True, m.group(1).strip(" «»\"")[:150]
+            done.append(f"финальный слайд: «{o.cta_text}»")
+            continue
+        m = re.search(r"заголов\w*\s*[:—-]\s*(.+)$", part.strip(), re.IGNORECASE)
+        if m:
+            o.hook, o.hook_text = True, m.group(1).strip(" «»\"")[:80]
+            done.append(f"заголовок: «{o.hook_text}»")
+            continue
+
         sub_ctx = re.search(SUB_WORDS, t)
+
+        # --- новые фишки ---
+        if re.search(r"(слайд|концовк)", t):
+            o.cta = not re.search(REMOVE, t)
+            done.append("финальный слайд" if o.cta else "без финального слайда")
+        if re.search(r"заголов", t):
+            o.hook = not re.search(REMOVE, t)
+            if re.search(r"(друг|нов|смени|поменяй)", t):
+                o.hook_text = ""
+            done.append("заголовок в начале" if o.hook else "без заголовка")
+        if re.search(r"(паразит|э-э|экань|мычан)", t):
+            o.remove_fillers = not re.search(r"(верни|не убирай|оставь)", t)
+            done.append("убираю слова-паразиты" if o.remove_fillers else "слова-паразиты оставляю")
+        if re.search(r"(зум|приближ|наезд)", t):
+            o.autozoom = not re.search(REMOVE, t)
+            done.append("автозум" if o.autozoom else "без автозума")
+        if re.search(r"(шум|чище звук|звук чище|чистый звук|эхо)", t):
+            o.audio_clean = not re.search(r"(верни|не трогай|оставь)", t)
+            done.append("чищу звук" if o.audio_clean else "звук без обработки")
+        if re.search(r"(эмодзи|смайл|ключев\w* слов)", t):
+            o.sub_keywords = not re.search(REMOVE, t)
+            done.append("ключевые слова и эмодзи" if o.sub_keywords else "без эмодзи и выделения")
+        if re.search(r"(подсвет|выдел)", t):
+            for pattern, color in COLOR_WORDS:
+                if re.search(pattern, t):
+                    o.sub_hl_color = color
+                    done.append(f"цвет подсветки: {color}")
+                    break
+        anim = ("none" if re.search(r"без анимац", t) else "karaoke" if re.search(r"(караоке|подсвечива)", t)
+                else "pop" if re.search(r"(выпрыг|прыга)", t) else "typewriter" if re.search(r"(печата|по одному появл)", t)
+                else "fade" if sub_ctx and re.search(r"плавн", t) else None)
+        if anim:
+            o.sub_anim, o.subtitles = anim, True
+            done.append(f"анимация субтитров: {anim}")
 
         # --- субтитры ---
         if re.search(r"субтитр", t) and re.search(REMOVE, t):
@@ -230,7 +281,7 @@ def apply_edits(text: str, o: EditOptions) -> list[str]:
             else:
                 o.cut_silence = True
                 done.append("убираю паузы")
-        if re.search(r"(переход|плавн|затухан)", t):
+        if re.search(r"(переход|плавн|затухан)", t) and not anim:
             o.fades = not re.search(REMOVE, t)
             done.append("плавные переходы" if o.fades else "без переходов")
 

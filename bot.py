@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 import logging
 import re
@@ -21,6 +22,8 @@ import editor
 import photos
 import plans
 import styles
+import subs
+import website
 from config import ADMIN_HOST, ADMIN_IDS, ADMIN_PASSWORD, ADMIN_PORT, BOT_TOKEN, DICTIONARY_FILE, PREVIEWS_DIR, LOCAL_API_URL, MAX_DOWNLOAD_MB, MAX_UPLOAD_MB, WORK_DIR, WORKERS
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -57,8 +60,9 @@ class Session:
     options: editor.EditOptions = field(default_factory=editor.EditOptions)
     quiz: list = field(default_factory=list)  # оставшиеся вопросы опроса
     awaiting_music: bool = False  # ждём ссылку или аудиофайл
-    awaiting_photos: str = ""
-    awaiting_color: bool = False  # ждём свой цвет субтитров (HEX)  # "user" — ждём фото от клиента, "web" — ждём, что искать
+    awaiting_photos: str = ""  # "user" — ждём фото от клиента, "web" — ждём, что искать
+    awaiting_color: bool = False  # ждём свой цвет субтитров (HEX)
+    awaiting_text: str = ""  # "hook" / "cta" — ждём свой текст заголовка или финального слайда
     use_credit: bool = False
     has_result: bool = False  # ролик уже был готов, дальше идут правки
     busy: bool = False
@@ -71,26 +75,63 @@ queue: asyncio.Queue[Session] = asyncio.Queue()
 
 # ---------- Опрос: вопросы, которые задаём после включения опции ----------
 
+CTA_TEXTS = [
+    "Пиши «МОНТАЖ» в комментариях — отправим подарок",
+    "Подписывайся, дальше ещё интереснее",
+    "Ссылка в профиле",
+    "Пиши «ХОЧУ» в директ",
+]
+SUB_DETAILS = {"sub_color", "sub_font", "sub_size", "sub_pos", "sub_style", "sub_anim", "sub_hl_color", "sub_words"}
+
+
+def subtitle_details() -> list:
+    """Вопросы для ручной настройки субтитров (если не выбран готовый стиль)."""
+    return [
+        ("sub_color", "💬 Какого цвета субтитры? Пример на картинке.",
+         [(f"{i}. {name}", key) for i, (name, key, _) in enumerate(styles.COLORS, 1)] + [("🎨 Свой цвет", "custom")],
+         PREVIEWS_DIR / "colors.png"),
+        ("sub_font", "🔤 Какой шрифт? Пример на картинке.",
+         [(f"{i}. {title}", title) for i, (title, _, _) in enumerate(styles.FONTS, 1)],
+         PREVIEWS_DIR / "fonts.png"),
+        ("sub_size", "🔠 Какой размер текста?",
+         [("Маленький", "S"), ("Средний", "M"), ("Большой", "L"), ("Огромный", "XL")]),
+        ("sub_pos", "📍 Где разместить субтитры?",
+         [("⬇️ Снизу", "bottom"), ("⏺ По центру", "center"), ("⬆️ Сверху", "top")]),
+        ("sub_style", "🎨 Какой стиль?",
+         [("С обводкой", "outline"), ("На тёмной плашке", "box"), ("КАПСОМ", "caps")]),
+        ("sub_anim", "🎬 Как появляются слова?",
+         [("💥 Выпрыгивают", "pop"), ("🎤 Караоке: подсветка слова", "karaoke"),
+          ("⌨️ По одному слову", "typewriter"), ("🌫 Плавно", "fade"), ("Без анимации", "none")]),
+        ("sub_hl_color", "🖍 Цвет подсветки (текущее и важные слова)?",
+         [("🟡 Жёлтый", "yellow"), ("🟢 Зелёный", "green"), ("🟠 Оранжевый", "orange"), ("🩷 Розовый", "pink"),
+          ("🔵 Голубой", "cyan"), ("🔴 Красный", "red")]),
+        ("sub_words", "📝 Сколько слов показывать за раз?",
+         [("1 слово (динамично)", 1), ("2–3 слова", 3), ("Целая фраза", 7)]),
+    ]
+
 def questions_for(option: str) -> list:
     """Список вопросов: (поле настроек, текст вопроса, [(подпись кнопки, значение), ...])"""
     if option == "subtitles":
         return [
-            ("sub_color", "💬 Какого цвета субтитры? Пример на картинке.",
-             [(f"{i}. {name}", key) for i, (name, key, _) in enumerate(styles.COLORS, 1)] + [("🎨 Свой цвет", "custom")],
-             PREVIEWS_DIR / "colors.png"),
-            ("sub_font", "🔤 Какой шрифт? Пример на картинке.",
-             [(f"{i}. {title}", title) for i, (title, _, _) in enumerate(styles.FONTS, 1)],
-             PREVIEWS_DIR / "fonts.png"),
-            ("sub_size", "🔠 Какой размер текста?",
-             [("Маленький", "S"), ("Средний", "M"), ("Большой", "L"), ("Огромный", "XL")]),
-            ("sub_pos", "📍 Где разместить субтитры?",
-             [("⬇️ Снизу", "bottom"), ("⏺ По центру", "center"), ("⬆️ Сверху", "top")]),
-            ("sub_style", "🎨 Какой стиль?",
-             [("С обводкой", "outline"), ("На тёмной плашке", "box"), ("КАПСОМ", "caps")]),
-            ("sub_words", "📝 Сколько слов показывать за раз?",
-             [("1 слово (динамично)", 1), ("2–3 слова", 3), ("Целая фраза", 7)]),
+            ("sub_preset", "✨ Выбери готовый стиль (пример на картинке) или настрой всё сам.",
+             [(title, key) for key, (title, _) in subs.PRESETS.items()] + [("⚙️ Настрою сам", "manual")],
+             PREVIEWS_DIR / "styles.png"),
+            *subtitle_details(),
+            ("sub_keywords", "✨ Выделять важные слова цветом и ставить к ним эмодзи? (делает ИИ)",
+             [("✅ Да", True), ("Нет", False)]),
             ("language", "🗣 На каком языке говорят в видео?",
              [("Определить сам", "auto"), ("Русский", "ru"), ("Қазақша", "kk")]),
+        ]
+    if option == "hook":
+        return [("hook_text", "🪝 Заголовок на первые 2 секунды цепляет зрителя, чтобы он не пролистал. Какой поставить?",
+                 [("🤖 Придумай сам", ""), ("✍️ Напишу свой", "custom")])]
+    if option == "cta":
+        return [
+            ("cta_text", "🎬 Что написать на финальном слайде?",
+             [(t, t) for t in CTA_TEXTS] + [("✍️ Свой текст", "custom")]),
+            ("cta_bg", "🎨 Цвет фона слайда?",
+             [("⚫ Чёрный", "black"), ("⚪ Белый", "white"), ("🟡 Жёлтый", "yellow"), ("🔵 Синий", "blue"),
+              ("🟣 Фиолетовый", "purple"), ("🔴 Красный", "red")]),
         ]
     if option == "music":
         tracks = [(f"🎵 {i}. {p.stem.split(' ', 1)[-1]}", p.name) for i, p in enumerate(editor.music_tracks(), 1)]
@@ -131,14 +172,21 @@ def main_menu(o: editor.EditOptions) -> InlineKeyboardMarkup:
          b(text=f"{onoff(o.photos)} Фото", callback_data="opt:photos")],
         [b(text=f"📐 Формат: {aspect}", callback_data="cycle:aspect"),
          b(text=f"⏱ Длина: {length}", callback_data="cycle:max_len")],
-        [b(text=f"{onoff(o.smart_cut)} 🤖 ИИ выберет лучший момент", callback_data="opt:smart_cut")],
+        [b(text=f"{onoff(o.remove_fillers)} Убрать «э-э», «ну»", callback_data="opt:remove_fillers"),
+         b(text=f"{onoff(o.autozoom)} Автозум", callback_data="opt:autozoom")],
+        [b(text=f"{onoff(o.hook)} Заголовок в начале", callback_data="opt:hook"),
+         b(text=f"{onoff(o.audio_clean)} Чистый звук", callback_data="opt:audio_clean")],
+        [b(text=f"{onoff(o.cta)} Финальный слайд", callback_data="opt:cta"),
+         b(text=f"{onoff(o.smart_cut)} 🤖 Лучший момент", callback_data="opt:smart_cut")],
         [b(text="▶️ Начать монтаж", callback_data="go"),
          b(text="✖️ Отмена", callback_data="cancel")],
     ])
 
 
 CYCLES = {"aspect": editor.ASPECTS, "max_len": editor.LENGTHS}
-MENU_TEXT = "Отметь, что сделать с видео (✅ = включено), и нажми «Начать монтаж».\nПри включении опции я задам пару вопросов."
+MENU_TEXT = ("Отметь, что сделать с видео (✅ = включено), и нажми «Начать монтаж».\n"
+             "При включении опции я задам пару вопросов.\n\n"
+             "🔗 Есть сайт? Пришли ссылку — возьму с него название, преимущества, контакты и фото для ролика.")
 
 
 def render(s: Session) -> tuple[str, InlineKeyboardMarkup]:
@@ -155,6 +203,10 @@ def render(s: Session) -> tuple[str, InlineKeyboardMarkup]:
     if s.awaiting_music:
         return ("🔗 Пришли ссылку на звук (TikTok, YouTube, SoundCloud, Instagram) или отправь аудиофайл.",
                 InlineKeyboardMarkup(inline_keyboard=[[b(text="← Выбрать из наших треков", callback_data="music_back")]]))
+    if s.awaiting_text:
+        what = "заголовок (до 6 слов)" if s.awaiting_text == "hook" else "текст финального слайда"
+        return (f"✍️ Напиши {what} одним сообщением.",
+                InlineKeyboardMarkup(inline_keyboard=[[b(text="← Отмена", callback_data="text_cancel")]]))
     if s.awaiting_color:
         return ("🎨 Напиши свой цвет в формате HEX, например #FF8800.\nПодобрать цвет: htmlcolorcodes.com",
                 InlineKeyboardMarkup(inline_keyboard=[[b(text="← Назад к цветам", callback_data="color_back")]]))
@@ -173,12 +225,13 @@ def result_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [b(text="✏️ Внести правки", callback_data="edit_help"),
          b(text="⚙️ Настройки", callback_data="settings")],
+        [b(text="📝 Описание и хэштеги", callback_data="caption")],
     ])
 
 
 def preview_for(s: Session) -> Path | None:
     """Картинка-пример к текущему вопросу (шрифты, цвета)."""
-    if s.quiz and not (s.awaiting_color or s.awaiting_music or s.awaiting_photos) and len(s.quiz[0]) > 3:
+    if s.quiz and not (s.awaiting_color or s.awaiting_music or s.awaiting_photos or s.awaiting_text) and len(s.quiz[0]) > 3:
         return s.quiz[0][3]
     return None
 
@@ -221,7 +274,11 @@ async def cmd_start(message: Message):
         "💬 добавлю субтитры (русский и казахский)\n"
         "📐 сделаю вертикальный формат 9:16\n"
         "🎵 добавлю музыку (нашу или твою по ссылке), 🎨 цвет, ✨ плавное начало и конец\n\n"
-        "🖼 добавлю фото (твои или найду в интернете) поверх видео или фоном за тобой\n\n"
+        "🖼 добавлю фото (твои или найду в интернете) поверх видео или фоном за тобой\n"
+        "✨ анимированные субтитры (караоке, выпрыгивают), 8 готовых стилей, эмодзи\n"
+        "🪝 заголовок в начале, 🎬 финальный слайд «Пиши МОНТАЖ…», 🧹 уберу «э-э» и «ну»\n"
+        "🔗 пришли ссылку на сайт — возьму с него информацию для ролика\n"
+        "📝 напишу описание и хэштеги\n\n"
         "А потом можно просто написать правки: «субтитры больше», «убери музыку», «обрежь первые 3 сек».\n\n"
         "Словарь имён для субтитров: /words\nТарифы: /plans  ·  Мой тариф: /me"
     )
@@ -381,9 +438,21 @@ async def on_answer(call: CallbackQuery):
     question = s.quiz.pop(0)
     field_name, answers = question[0], question[2]
     choice = call.data.split(":", 1)[1]
+    if field_name == "sub_preset":
+        key = answers[int(choice)][1] if choice != "skip" else "manual"
+        if key != "manual":
+            for k, v in subs.PRESETS[key][1].items():
+                setattr(s.options, k, v)
+            s.quiz = [q for q in s.quiz if q[0] not in SUB_DETAILS]  # стиль готов, детали не спрашиваем
+        await show(call, s)
+        await call.answer(f"Стиль: {subs.PRESETS[key][0]}" if key != "manual" else None)
+        return
     if choice != "skip":
         value = answers[int(choice)][1]
-        setattr(s.options, field_name, value)
+        if value == "custom" and field_name in ("hook_text", "cta_text"):
+            s.awaiting_text = "hook" if field_name == "hook_text" else "cta"
+        else:
+            setattr(s.options, field_name, value)
         if field_name == "music_track" and value == "custom":
             s.awaiting_music = True
         if field_name == "sub_color" and value == "custom":
@@ -420,7 +489,18 @@ async def on_color_back(call: CallbackQuery):
         await call.answer()
         return
     s.awaiting_color = False
-    s.quiz.insert(0, questions_for("subtitles")[0])
+    s.quiz.insert(0, subtitle_details()[0])
+    await show(call, s)
+    await call.answer()
+
+
+@dp.callback_query(F.data == "text_cancel")
+async def on_text_cancel(call: CallbackQuery):
+    s = get_session(call)
+    if not s:
+        await call.answer()
+        return
+    s.awaiting_text = ""  # остаётся текст по умолчанию: ИИ-заголовок или стандартный призыв
     await show(call, s)
     await call.answer()
 
@@ -520,7 +600,8 @@ async def on_go(call: CallbackQuery):
         await call.answer("Уже монтирую, подожди 🙂", show_alert=True)
         return
     o = s.options
-    if not (o.cut_silence or o.subtitles or o.music or o.fades or o.color or o.aspect != "orig" or o.max_len):
+    if not (o.cut_silence or o.subtitles or o.music or o.fades or o.color or o.aspect != "orig" or o.max_len
+            or o.photos or o.remove_fillers or o.autozoom or o.hook or o.audio_clean or o.cta):
         await call.answer("Ничего не выбрано. Отметь хотя бы одну опцию.", show_alert=True)
         return
     await call.message.edit_text("⏳ Принято!")
@@ -537,6 +618,9 @@ async def start_job(s: Session):
         s.use_credit = use_credit
         db.consume(s.user_id, use_credit)
     s.options.hotwords = " ".join(dictionary_words(s.user_id))
+    for fix in db.get_fixes(s.user_id):  # исправления, которые клиент уже делал раньше («Маша» → «Магжан»)
+        if fix not in s.options.replacements:
+            s.options.replacements.append(fix)
     s.video_id = db.add_video(s.user_id, s.duration, json.dumps(asdict(s.options), ensure_ascii=False), s.has_result)
     s.busy = True
     await queue.put(s)
@@ -562,9 +646,60 @@ async def on_settings(call: CallbackQuery):
     await call.answer()
 
 
+DEFAULT_TAGS = "#reels #рекомендации #тренды #казахстан #алматы #астана #shorts #tiktok"
+
+
+def make_caption(s: Session) -> str:
+    """Описание к публикации: ИИ пишет по тексту ролика, без ИИ — начало речи и общие хэштеги."""
+    src = s.workdir / "input.mp4"
+    caches = sorted(s.workdir.glob("words_*.json"), key=lambda p: p.stat().st_mtime)
+    if caches:
+        words = json.loads(caches[-1].read_text(encoding="utf-8"))
+    elif src.exists() and editor.has_audio(src):
+        words = editor._cached_words(src, s.workdir, s.options, lambda text: None)
+    else:
+        words = []
+    text = editor.clean_text("".join(w[2] for w in words).strip(), s.options.replacements)
+    if not text:
+        return "В ролике нет речи, поэтому напишу только хэштеги:\n\n" + DEFAULT_TAGS
+    if ai.available():
+        try:
+            return ai.caption_and_hashtags(text)
+        except Exception as e:
+            log.warning("ИИ не написал описание: %s", e)
+    first = re.split(r"(?<=[.!?])\s", text)[0]
+    return f"{first[:200]}\n\n{DEFAULT_TAGS}"
+
+
+@dp.callback_query(F.data == "caption")
+async def on_caption(call: CallbackQuery):
+    s = get_session(call)
+    if not s:
+        await call.answer("Видео уже удалено, отправь его заново", show_alert=True)
+        return
+    if s.busy:
+        await call.answer("Подожди, я ещё монтирую 🙂", show_alert=True)
+        return
+    await call.answer("Пишу описание...")
+    try:
+        caption = await asyncio.to_thread(make_caption, s)
+    except Exception as e:
+        log.exception("Описание не получилось")
+        await call.message.answer(f"😔 Не получилось написать описание: {str(e)[:200]}")
+        return
+    await call.message.answer(f"📝 Описание для публикации (нажми, чтобы скопировать):\n\n<code>{html.escape(caption)}</code>",
+                              parse_mode="HTML")
+
+
 # ---------- Своя музыка: ссылка или аудиофайл ----------
 
 URL_RE = re.compile(r"https?://\S+")
+AUDIO_SITES = ("tiktok.com", "youtube.com", "youtu.be", "instagram.com", "soundcloud.com", "music.yandex",
+               "vk.com", "music.apple.com", "spotify.com")
+
+
+def is_audio_link(url: str) -> bool:
+    return any(site in url.lower() for site in AUDIO_SITES)
 
 
 async def set_custom_music(message: Message, s: Session, path: Path):
@@ -603,8 +738,25 @@ async def on_text(message: Message):
         await message.answer("Отправь мне видео, и я его смонтирую 🎬\nПодробнее: /start")
         return
 
+    if s.awaiting_text:
+        text = message.text.strip()[:150]
+        if s.awaiting_text == "hook":
+            s.options.hook, s.options.hook_text = True, text
+        else:
+            s.options.cta, s.options.cta_text = True, text
+        s.awaiting_text = ""
+        if s.has_result and not s.quiz:
+            await message.answer("✅ Записал, перемонтирую...")
+            await start_job(s)
+            return
+        await send_screen(s, prefix="✅ Записал.\n\n")
+        return
+
     url = URL_RE.search(message.text)
-    if s.awaiting_music or (url and "музык" in message.text.lower()):
+    if url and not s.awaiting_music and not is_audio_link(url.group(0)) and "музык" not in message.text.lower():
+        await study_site(message, s, url.group(0))
+        return
+    if s.awaiting_music or (url and (is_audio_link(url.group(0)) or "музык" in message.text.lower())):
         if not url:
             await message.answer("Это не похоже на ссылку. Пришли ссылку на звук или аудиофайл.")
             return
@@ -653,8 +805,9 @@ async def on_text(message: Message):
         await status.delete()
     if not done and not photo_queries:
         done = edits.apply_edits(message.text, s.options)  # запасной вариант: правила
-    for _, new in s.options.replacements[old_replacements:]:
-        db.add_words(s.user_id, [new])  # «замени Маша на Магжан» — запоминаем Магжан на будущее
+    for old, new in s.options.replacements[old_replacements:]:
+        db.add_words(s.user_id, [new])  # «замени Маша на Магжан» — запоминаем Магжан для распознавания
+        db.add_fix(s.user_id, old, new)  # и само исправление: в следующих видео сделаем его сразу
     if photo_queries:
         await search_and_add_photos(message, s, ", ".join(photo_queries))
         return
@@ -667,6 +820,55 @@ async def on_text(message: Message):
         return
     await message.answer("Понял: " + ", ".join(done) + ". Перемонтирую...")
     await start_job(s)
+
+
+# ---------- Ссылка на сайт: берём факты для ролика ----------
+
+async def study_site(message: Message, s: Session, url: str):
+    if s.busy:
+        await message.answer("Подожди, я ещё монтирую 🙂")
+        return
+    status = await message.answer("🌐 Изучаю сайт...")
+    try:
+        facts = await asyncio.to_thread(website.study, url, s.workdir)
+    except Exception as e:
+        log.warning("Сайт не прочитан: %s", e)
+        await status.edit_text(f"😔 Не получилось открыть сайт. Проверь ссылку.\nПричина: {str(e)[:200]}")
+        return
+    o = s.options
+    lines = ["🌐 Вот что я нашёл на сайте:"]
+    if facts.get("name"):
+        lines.append(f"🏷 {facts['name']}")
+    if facts.get("about"):
+        lines.append(f"ℹ️ {facts['about']}")
+    for key, icon in (("key_points", "✅"), ("prices", "💰"), ("contacts", "📞")):
+        for item in (facts.get(key) or [])[:5]:
+            lines.append(f"{icon} {item}")
+    used = []
+    if facts.get("cta"):
+        o.cta, o.cta_text = True, editor.strip_emoji(str(facts["cta"]))[:150]
+        used.append(f"финальный слайд «{o.cta_text}»")
+    if facts.get("hook"):
+        o.hook, o.hook_text = True, str(facts["hook"])[:80]
+        used.append(f"заголовок «{o.hook_text}»")
+    images = facts.get("images") or []
+    if images:
+        o.photos, o.photo_mode = True, "overlay"
+        o.photo_files += [[str(p), ""] for p in images]
+        used.append(f"фото с сайта: {len(images)}")
+    if len(lines) == 1 and not used:
+        await status.edit_text("😔 На сайте почти нет текста, который я могу прочитать. Попробуй другую страницу.")
+        return
+    if used:
+        lines += ["", "Добавил в ролик: " + ", ".join(used) + ".", "Поменять можно правкой, например: «слайд: Звони сейчас»."]
+    elif not ai.available():
+        lines += ["", "Чтобы я сам сделал из этого заголовок и финальный слайд, запусти ИИ (Ollama)."]
+    await status.edit_text("\n".join(lines)[:4000])
+    if s.has_result and used:
+        await message.answer("Перемонтирую с информацией с сайта...")
+        await start_job(s)
+        return
+    await send_screen(s)
 
 
 # ---------- Фото ----------

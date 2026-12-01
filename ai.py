@@ -77,6 +77,17 @@ FIELDS = {
     "color_preset": '"bright" | "warm" | "cold" | "cinema" | "bw"',
     "photo_mode": '"overlay" (поверх) | "background" (фоном за человеком)',
     "smart_cut": "bool — выбрать самый интересный кусок (вместе с max_len)",
+    "sub_anim": '"pop" (выпрыгивают) | "karaoke" (подсветка текущего слова) | "typewriter" (по одному слову) | "fade" | "none"',
+    "sub_hl_color": "цвет подсветки слов, как sub_color",
+    "sub_keywords": "bool — выделять важные слова цветом и ставить эмодзи",
+    "remove_fillers": "bool — вырезать слова-паразиты (э-э, ну, короче)",
+    "autozoom": "bool — лёгкий наезд камеры на фразах",
+    "audio_clean": "bool — убрать шум и выровнять громкость голоса",
+    "hook": "bool — заголовок в первые секунды",
+    "hook_text": "str — текст заголовка (пусто = придумать)",
+    "cta": "bool — финальный слайд с призывом",
+    "cta_text": "str — текст финального слайда",
+    "cta_bg": "цвет фона финального слайда, как sub_color",
 }
 
 EDIT_SYSTEM = (
@@ -98,10 +109,13 @@ def _valid(field: str, value, current):
         "sub_style": {"outline", "box", "caps"}, "music_volume": {"low", "mid", "high"},
         "color_preset": {"bright", "warm", "cold", "cinema", "bw"}, "photo_mode": {"overlay", "background"},
         "sub_font": {t for t, _, _ in styles.FONTS},
+        "sub_anim": {"pop", "karaoke", "typewriter", "fade", "none"},
     }
     if field in allowed:
         return value if value in allowed[field] else None
-    if field == "sub_color":
+    if field in ("hook_text", "cta_text"):
+        return value.strip()[:150] if isinstance(value, str) else None
+    if field in ("sub_color", "sub_hl_color", "cta_bg"):
         try:
             return value if value in styles.COLOR_HEX else styles.to_hex(str(value))
         except ValueError:
@@ -197,3 +211,83 @@ def photo_ideas(words: list, n: int = 4) -> list[tuple[str, str]]:
         if isinstance(p, dict) and isinstance(p.get("query"), str) and p["query"].strip():
             ideas.append((p["query"].strip(), str(p.get("word") or "").strip()))
     return ideas[:n]
+
+
+# ---------- 4. Ключевые слова + эмодзи в субтитрах ----------
+
+def emoji_list() -> list[str]:
+    from config import BASE_DIR
+    path = BASE_DIR / "emoji" / "list.txt"
+    return [line.split()[0] for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def keywords(lines: list[str]) -> list[tuple[int, str, str]]:
+    """Самые важные слова в строках субтитров и эмодзи к ним. Возвращает [(номер строки, слово, эмодзи)]."""
+    allowed = emoji_list()
+    numbered = "\n".join(f"{i}: {t}" for i, t in enumerate(lines))
+    data = ask_json(
+        "Ты делаешь субтитры для Reels. В каждой второй-третьей строке выбери ОДНО самое важное слово (как написано "
+        f"в строке) и подходящий эмодзи строго из списка: {' '.join(allowed)}. Не выбирай служебные слова. "
+        "Ответь JSON: {\"items\": [{\"line\": номер, \"word\": \"слово\", \"emoji\": \"эмодзи\"}]}.",
+        numbered[:6000],
+    )
+    result = []
+    for it in data.get("items") or []:
+        try:
+            line, word, emoji = int(it["line"]), str(it["word"]).strip(), str(it.get("emoji", "")).strip()
+        except (KeyError, TypeError, ValueError):
+            continue
+        if 0 <= line < len(lines) and word:
+            result.append((line, word, emoji if emoji in allowed else ""))
+    return result
+
+
+# ---------- 5. Хук-заголовок, исправления, описание ----------
+
+def hook_title(text: str) -> str:
+    data = ask_json(
+        "Придумай короткий цепляющий заголовок (до 6 слов) для первых 2 секунд вертикального ролика, на языке "
+        "ролика. Без кавычек и хэштегов. Ответь JSON: {\"hook\": \"...\"}.", text[:4000])
+    return str(data.get("hook") or "").strip()[:80]
+
+
+def correct_words(text: str, dictionary: str) -> list[tuple[str, str]]:
+    """Находит слова, которые распознались неправильно (имена, термины), по контексту и словарю."""
+    data = ask_json(
+        "Это автоматическая расшифровка речи (русский или казахский). Найди слова, которые явно распознаны неверно "
+        "(перепутанные имена, названия, термины, казахские слова). Используй словарь правильных слов: "
+        f"{dictionary or '—'}. Не исправляй стиль и пунктуацию, только явные ошибки распознавания. "
+        "Ответь JSON: {\"fixes\": [[\"как распознано\", \"как правильно\"]]}. Если ошибок нет — пустой список.",
+        text[:6000],
+    )
+    fixes = []
+    for pair in data.get("fixes") or []:
+        if isinstance(pair, list) and len(pair) == 2 and all(isinstance(x, str) and x.strip() for x in pair):
+            if pair[0].strip().lower() != pair[1].strip().lower():
+                fixes.append((pair[0].strip(), pair[1].strip()))
+    return fixes[:30]
+
+
+def caption_and_hashtags(text: str) -> str:
+    data = ask_json(
+        "Напиши описание для публикации ролика в Instagram Reels/TikTok на языке ролика: 1–3 коротких предложения "
+        "с призывом к действию и 8–12 релевантных хэштегов. Ответь JSON: {\"caption\": \"...\", \"hashtags\": [\"#...\"]}.",
+        text[:4000],
+    )
+    tags = " ".join(t if str(t).startswith("#") else f"#{t}" for t in (data.get("hashtags") or []))
+    return f"{str(data.get('caption') or '').strip()}\n\n{tags}".strip()
+
+
+# ---------- 6. Информация с сайта ----------
+
+def site_facts(page_text: str) -> dict:
+    data = ask_json(
+        "Это текст с сайта компании или товара. Вытащи то, что пригодится для короткого рекламного ролика. "
+        "Ответь JSON: {\"name\": \"название\", \"about\": \"чем занимаются, 1 предложение\", "
+        "\"key_points\": [\"3-5 коротких преимуществ\"], \"prices\": [\"цены, если есть\"], "
+        "\"contacts\": [\"телефон, адрес, инстаграм\"], \"cta\": \"призыв для финального слайда, до 8 слов\", "
+        "\"hook\": \"заголовок до 6 слов\", \"photo_queries\": [\"2-3 запроса на английском для фотостока\"]}. "
+        "Пиши на русском. Ничего не выдумывай: если чего-то нет на сайте — пустая строка или пустой список.",
+        page_text[:8000],
+    )
+    return data if isinstance(data, dict) else {}
