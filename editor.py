@@ -20,12 +20,13 @@ LANGUAGES = ["auto", "ru", "kk"]
 
 @dataclass
 class EditOptions:
-    cut_silence: bool = True
-    subtitles: bool = True
+    # по умолчанию всё выключено: пользователь сам отмечает, что нужно
+    cut_silence: bool = False
+    subtitles: bool = False
     music: bool = False
-    fades: bool = True
+    fades: bool = False
     color: bool = False
-    aspect: str = "9:16"
+    aspect: str = "orig"
     max_len: int = 0
     language: str = "auto"
 

@@ -186,7 +186,7 @@ async def on_video(message: Message):
 
     job = Job(user_id=message.from_user.id, chat_id=message.chat.id, file_id=media.file_id, duration=duration)
     pending[job.user_id] = job
-    await message.answer("Выбери, что сделать с видео, и нажми «Начать монтаж»:",
+    await message.answer("Отметь, что сделать с видео (✅ = включено), и нажми «Начать монтаж»:",
                          reply_markup=options_keyboard(job.options))
 
 
@@ -222,6 +222,11 @@ async def on_go(call: CallbackQuery):
     job = pending.pop(call.from_user.id, None)
     if not job:
         await call.answer("Сначала отправь видео", show_alert=True)
+        return
+    o = job.options
+    if not (o.cut_silence or o.subtitles or o.music or o.fades or o.color or o.aspect != "orig" or o.max_len):
+        pending[job.user_id] = job
+        await call.answer("Ничего не выбрано. Отметь хотя бы одну опцию.", show_alert=True)
         return
     ok, reason, use_credit = db.check_quota(job.user_id, job.duration)
     if not ok:
