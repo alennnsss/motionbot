@@ -1,0 +1,8 @@
+.env
+venv/
+.venv/
+__pycache__/
+work/
+*.db
+music/*
+!music/README.md
