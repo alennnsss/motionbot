@@ -254,14 +254,14 @@ async def handle_job(job: Job):
     try:
         src = workdir / "input.mp4"
         await bot.download(job.file_id, destination=src)
-        result = await asyncio.to_thread(editor.process, src, workdir, job.options, on_step)
+        result, notes = await asyncio.to_thread(editor.process, src, workdir, job.options, on_step)
 
         size_mb = result.stat().st_size / 1024 / 1024
         if size_mb > MAX_UPLOAD_MB:
             raise RuntimeError(f"Готовое видео {size_mb:.0f} МБ, это больше лимита Telegram ({MAX_UPLOAD_MB} МБ)")
 
         await status.edit_text("📤 Отправляю...")
-        await bot.send_video(job.chat_id, FSInputFile(result), caption="Готово ✅ Отправь следующее видео!",
+        await bot.send_video(job.chat_id, FSInputFile(result), caption="\n".join(["Готово ✅", *notes]),
                              supports_streaming=True)
         await status.delete()
     except Exception as e:
@@ -285,6 +285,8 @@ async def worker():
 async def main():
     if not shutil.which(editor.FFMPEG):
         raise SystemExit("ffmpeg не найден. Установи его (см. README).")
+    if not editor.has_subtitles_filter():
+        log.warning("В ffmpeg нет фильтра subtitles (libass): субтитры работать не будут. См. README.")
     WORK_DIR.mkdir(exist_ok=True)
     for _ in range(WORKERS):
         asyncio.create_task(worker())

@@ -1,5 +1,6 @@
 """Монтаж видео: ffmpeg + faster-whisper. Все функции синхронные, бот вызывает их в отдельном потоке."""
 
+import logging
 import random
 import re
 import subprocess
@@ -7,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from config import FFMPEG, FFPROBE, MUSIC_DIR, WHISPER_MODEL
+
+log = logging.getLogger("motionbot.editor")
 
 # Размеры кадра для каждого формата
 SIZES = {"9:16": (720, 1280), "1:1": (720, 720), "4:5": (720, 900)}
@@ -98,13 +101,15 @@ def make_srt(path: Path, srt_path: Path, language: str, words_per_line: int = 4)
     if _whisper is None:
         _whisper = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
 
-    segments, _ = _whisper.transcribe(
+    segments, info = _whisper.transcribe(
         str(path),
         language=None if language == "auto" else language,
         word_timestamps=True,
         vad_filter=True,
     )
     words = [w for seg in segments for w in (seg.words or [])]
+    log.info("Whisper: язык=%s (%.0f%%), слов=%d, текст: %s", info.language, info.language_probability * 100,
+             len(words), "".join(w.word for w in words)[:300])
 
     lines, chunk = [], []
     for w in words:
@@ -129,9 +134,17 @@ def pick_music() -> Path | None:
     return random.choice(tracks) if tracks else None
 
 
+def has_subtitles_filter() -> bool:
+    """Есть ли в ffmpeg фильтр subtitles (нужна библиотека libass)."""
+    out = run([FFMPEG, "-hide_banner", "-filters"])
+    return re.search(r"\ssubtitles\s", out.stdout) is not None
+
+
 # ---------- Главная функция ----------
 
-def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: None) -> Path:
+def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: None) -> tuple[Path, list[str]]:
+    """Возвращает путь к готовому видео и список предупреждений для пользователя."""
+    notes = []
     base = src
     duration = get_duration(src)
     audio = has_audio(src)
@@ -149,9 +162,17 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         duration = float(opt.max_len)
 
     subs = False
-    if opt.subtitles and audio:
-        on_step("💬 Распознаю речь для субтитров...")
-        subs = make_srt(base, workdir / "subs.srt", opt.language) > 0
+    if opt.subtitles:
+        if not audio:
+            notes.append("Субтитры не добавлены: в видео нет звуковой дорожки.")
+        elif not has_subtitles_filter():
+            raise RuntimeError("В ffmpeg нет фильтра subtitles (нужен libass). Переустанови ffmpeg, см. README.")
+        else:
+            on_step("💬 Распознаю речь для субтитров...")
+            lines = make_srt(base, workdir / "subs.srt", opt.language)
+            subs = lines > 0
+            if not subs:
+                notes.append("Субтитры не добавлены: не удалось распознать речь. Попробуй выбрать язык кнопкой «🗣 Язык речи».")
 
     on_step("🎬 Собираю итоговое видео...")
     music = pick_music() if opt.music else None
@@ -198,4 +219,4 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     cmd += ["-t", f"{duration:.2f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
             "-movflags", "+faststart", out.name]
     run(cmd, cwd=workdir)  # cwd нужен, чтобы фильтр subtitles нашёл subs.srt (на Windows иначе проблемы с путями)
-    return out
+    return out, notes
