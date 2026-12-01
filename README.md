@@ -84,7 +84,8 @@ python bot.py
 
 То же самое, отличия:
 
-- ffmpeg: `brew install ffmpeg` (macOS) или `sudo apt install ffmpeg` (Ubuntu)
+- ffmpeg на macOS: `brew install ffmpeg-full`. **Обычный `brew install ffmpeg` не подходит**: в нём нет библиотеки libass, без которой не вшиваются субтитры. Бот сам найдёт ffmpeg-full, даже если он не в PATH. Проверка: `$(brew --prefix)/opt/ffmpeg-full/bin/ffmpeg -hide_banner -filters | grep subtitles` должна вывести строку с `subtitles`
+- ffmpeg на Ubuntu: `sudo apt install ffmpeg`
 - активация окружения: `source venv/bin/activate`
 - копирование настроек: `cp .env.example .env`
 
@@ -141,6 +142,17 @@ LOCAL_API_URL=http://localhost:8081
 Положи mp3 треки в папку `music/`. Бот берёт случайный. Используй только музыку без авторских прав (YouTube Audio Library, Pixabay Music), иначе ролики могут заблокировать в соцсетях.
 
 ---
+
+## Если субтитры не появляются
+
+При запуске бот пишет `В ffmpeg нет фильтра subtitles`, значит твой ffmpeg собран без libass. На macOS поставь `brew install ffmpeg-full` и перезапусти бота. Если ffmpeg лежит в нестандартном месте, укажи путь в `.env`:
+
+```
+FFMPEG=/путь/к/ffmpeg
+FFPROBE=/путь/к/ffprobe
+```
+
+Если в подписи к видео написано «не удалось распознать речь», посмотри в Терминале строку `Whisper: язык=..., слов=...` и попробуй выбрать язык кнопкой вручную.
 
 ## Настройки качества
 

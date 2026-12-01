@@ -17,8 +17,20 @@ LOCAL_API_URL = os.getenv("LOCAL_API_URL", "").strip()
 # tiny / base / small / medium / large-v3. Для казахского лучше medium.
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "small")
 WORKERS = int(os.getenv("WORKERS", "1"))
-FFMPEG = os.getenv("FFMPEG", "ffmpeg")
-FFPROBE = os.getenv("FFPROBE", "ffprobe")
+
+
+def _ffmpeg_full_dir() -> str | None:
+    """На macOS обычный ffmpeg из Homebrew не умеет субтитры, а ffmpeg-full умеет, но лежит не в PATH."""
+    for d in ["/opt/homebrew/opt/ffmpeg-full/bin", "/usr/local/opt/ffmpeg-full/bin",
+              str(Path.home() / ".homebrew/opt/ffmpeg-full/bin")]:
+        if Path(d, "ffmpeg").exists():
+            return d
+    return None
+
+
+_full = _ffmpeg_full_dir()
+FFMPEG = os.getenv("FFMPEG") or (f"{_full}/ffmpeg" if _full else "ffmpeg")
+FFPROBE = os.getenv("FFPROBE") or (f"{_full}/ffprobe" if _full else "ffprobe")
 
 WORK_DIR = BASE_DIR / "work"
 MUSIC_DIR = BASE_DIR / "music"

@@ -285,8 +285,9 @@ async def worker():
 async def main():
     if not shutil.which(editor.FFMPEG):
         raise SystemExit("ffmpeg не найден. Установи его (см. README).")
+    log.info("ffmpeg: %s", editor.FFMPEG)
     if not editor.has_subtitles_filter():
-        log.warning("В ffmpeg нет фильтра subtitles (libass): субтитры работать не будут. См. README.")
+        log.warning("В ffmpeg нет фильтра subtitles (libass): субтитры работать не будут. На macOS: brew install ffmpeg-full")
     WORK_DIR.mkdir(exist_ok=True)
     for _ in range(WORKERS):
         asyncio.create_task(worker())
