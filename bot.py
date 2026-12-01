@@ -239,6 +239,7 @@ async def handle_job(job: Job):
     workdir = WORK_DIR / uuid.uuid4().hex
     workdir.mkdir(parents=True)
     status = await bot.send_message(job.chat_id, "⬇️ Скачиваю видео...")
+    log.info("Задача: user=%s, опции=%s", job.user_id, job.options)
     loop = asyncio.get_running_loop()
 
     async def set_status(text: str):

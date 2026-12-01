@@ -101,13 +101,14 @@ def make_srt(path: Path, srt_path: Path, language: str, words_per_line: int = 4)
     if _whisper is None:
         _whisper = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
 
-    segments, info = _whisper.transcribe(
-        str(path),
-        language=None if language == "auto" else language,
-        word_timestamps=True,
-        vad_filter=True,
-    )
+    lang = None if language == "auto" else language
+    segments, info = _whisper.transcribe(str(path), language=lang, word_timestamps=True, vad_filter=True)
     words = [w for seg in segments for w in (seg.words or [])]
+    if not words:
+        # на тихой записи фильтр тишины (VAD) может выкинуть всю речь, пробуем без него
+        log.info("Whisper: с VAD слов нет, пробую без VAD")
+        segments, info = _whisper.transcribe(str(path), language=lang, word_timestamps=True, vad_filter=False)
+        words = [w for seg in segments for w in (seg.words or [])]
     log.info("Whisper: язык=%s (%.0f%%), слов=%d, текст: %s", info.language, info.language_probability * 100,
              len(words), "".join(w.word for w in words)[:300])
 
@@ -143,20 +144,26 @@ def has_subtitles_filter() -> bool:
 # ---------- Главная функция ----------
 
 def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: None) -> tuple[Path, list[str]]:
-    """Возвращает путь к готовому видео и список предупреждений для пользователя."""
+    """Возвращает путь к готовому видео и отчёт для пользователя (что сделано)."""
     notes = []
     base = src
     duration = get_duration(src)
     audio = has_audio(src)
+    log.info("Монтаж: %s, длина=%.1f сек, звук=%s, опции=%s", src.name, duration, audio, opt)
 
     if opt.cut_silence and audio:
         on_step("✂️ Убираю паузы...")
         segments = find_speech(src, duration)
         kept = sum(e - s for s, e in segments)
+        log.info("Паузы: кусков с речью=%d, остаётся %.1f из %.1f сек", len(segments), kept, duration)
         if segments and kept < duration - 0.5:
             base = workdir / "cut.mp4"
             cut_segments(src, base, segments)
-            duration = get_duration(base)
+            new_duration = get_duration(base)
+            notes.append(f"✂️ Убрано пауз: {duration - new_duration:.1f} сек")
+            duration = new_duration
+        else:
+            notes.append("✂️ Пауз не найдено")
 
     if opt.max_len and duration > opt.max_len:
         duration = float(opt.max_len)
@@ -171,11 +178,19 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
             on_step("💬 Распознаю речь для субтитров...")
             lines = make_srt(base, workdir / "subs.srt", opt.language)
             subs = lines > 0
-            if not subs:
+            if subs:
+                notes.append(f"💬 Субтитры: {lines} строк")
+            else:
                 notes.append("Субтитры не добавлены: не удалось распознать речь. Попробуй выбрать язык кнопкой «🗣 Язык речи».")
 
     on_step("🎬 Собираю итоговое видео...")
     music = pick_music() if opt.music else None
+    if opt.aspect in SIZES:
+        notes.append(f"📐 Формат {opt.aspect}")
+    if opt.color:
+        notes.append("🎨 Цветокоррекция")
+    if music:
+        notes.append(f"🎵 Музыка: {music.name}")
 
     # --- видео ---
     if opt.aspect in SIZES:
@@ -218,5 +233,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         cmd += ["-map", "[aout]", "-c:a", "aac", "-b:a", "128k"]
     cmd += ["-t", f"{duration:.2f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
             "-movflags", "+faststart", out.name]
+    log.info("ffmpeg: %s", " ".join(cmd))
     run(cmd, cwd=workdir)  # cwd нужен, чтобы фильтр subtitles нашёл subs.srt (на Windows иначе проблемы с путями)
+    log.info("Готово: %s, отчёт: %s", out, notes)
     return out, notes
