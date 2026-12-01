@@ -2,7 +2,7 @@ import sqlite3
 from datetime import date, datetime, timedelta
 
 import plans
-from config import DB_PATH
+from config import DB_PATH, LIMITS_ENABLED
 
 conn = sqlite3.connect(DB_PATH, check_same_thread=False)
 conn.row_factory = sqlite3.Row
@@ -45,6 +45,8 @@ def is_pro(user: sqlite3.Row) -> bool:
 
 def check_quota(user_id: int, duration: float) -> tuple[bool, str, bool]:
     """Можно ли обработать видео. Возвращает (можно, причина_отказа, списать_кредит)."""
+    if not LIMITS_ENABLED:
+        return True, "", False
     user = get_user(user_id)
     pro = is_pro(user)
     daily = plans.PRO_DAILY if pro else plans.FREE_DAILY

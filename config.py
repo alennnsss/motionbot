@@ -18,6 +18,9 @@ LOCAL_API_URL = os.getenv("LOCAL_API_URL", "").strip()
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "small")
 WORKERS = int(os.getenv("WORKERS", "1"))
 
+# Лимиты тарифов (видео в день, длина). false = без ограничений, для теста.
+LIMITS_ENABLED = os.getenv("LIMITS_ENABLED", "false").lower() == "true"
+
 
 def _ffmpeg_full_dir() -> str | None:
     """На macOS обычный ffmpeg из Homebrew не умеет субтитры, а ffmpeg-full умеет, но лежит не в PATH."""
