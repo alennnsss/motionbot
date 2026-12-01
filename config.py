@@ -14,8 +14,8 @@ ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split("
 # Пусто = обычный api.telegram.org с лимитом 20 МБ на скачивание.
 LOCAL_API_URL = os.getenv("LOCAL_API_URL", "").strip()
 
-# tiny / base / small / medium / large-v3. Для казахского лучше medium.
-WHISPER_MODEL = os.getenv("WHISPER_MODEL", "small")
+# small / medium / large-v3-turbo / large-v3. Чем больше, тем точнее (особенно казахский), но медленнее.
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "large-v3-turbo")
 WORKERS = int(os.getenv("WORKERS", "1"))
 
 # Лимиты тарифов (видео в день, длина). false = без ограничений, для теста.
@@ -35,7 +35,12 @@ _full = _ffmpeg_full_dir()
 FFMPEG = os.getenv("FFMPEG") or (f"{_full}/ffmpeg" if _full else "ffmpeg")
 FFPROBE = os.getenv("FFPROBE") or (f"{_full}/ffprobe" if _full else "ffprobe")
 
+# Бесплатный ключ Pexels для поиска фото (pexels.com/api). Без ключа ищем в Openverse и Wikimedia.
+PEXELS_API_KEY = os.getenv("PEXELS_API_KEY", "").strip()
+
 WORK_DIR = BASE_DIR / "work"
+DICTIONARY_FILE = BASE_DIR / "dictionary.txt"
+MODELS_DIR = BASE_DIR / "models"
 MUSIC_DIR = BASE_DIR / "music"
 DB_PATH = BASE_DIR / "motionbot.db"
 

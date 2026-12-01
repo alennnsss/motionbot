@@ -1,5 +1,6 @@
 """Монтаж видео: ffmpeg + faster-whisper. Все функции синхронные, бот вызывает их в отдельном потоке."""
 
+import hashlib
 import json
 import logging
 import random
@@ -62,6 +63,13 @@ class EditOptions:
     # обрезка
     trim_start: float = 0
     trim_end: float = 0
+    # фото
+    photos: bool = False
+    photo_mode: str = "overlay"  # overlay = поверх видео, background = фоном за человеком
+    photo_source: str = "user"  # user = пришлёт сам, web = поиск в интернете
+    photo_files: list = field(default_factory=list)  # [[путь, ключевое слово], ...]
+    # слова-подсказки для распознавания (имена, названия): заполняет бот из словаря
+    hotwords: str = ""
 
 
 def run(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
@@ -137,7 +145,7 @@ def load_audio(path: Path):
     return np.frombuffer(out.stdout, np.int16).astype(np.float32) / 32768.0
 
 
-def transcribe(path: Path, language: str) -> list[list]:
+def transcribe(path: Path, language: str, hotwords: str = "") -> list[list]:
     """Распознаёт речь. Возвращает слова: [[начало, конец, "слово"], ...]"""
     global _whisper
     from faster_whisper import WhisperModel  # импорт тут, чтобы бот стартовал быстро
@@ -147,12 +155,14 @@ def transcribe(path: Path, language: str) -> list[list]:
 
     lang = None if language == "auto" else language
     audio = load_audio(path)
-    segments, info = _whisper.transcribe(audio, language=lang, word_timestamps=True, vad_filter=True)
+    extra = {"hotwords": hotwords} if hotwords else {}  # подсказки: имена и слова, которые Whisper путает
+    segments, info = _whisper.transcribe(audio, language=lang, word_timestamps=True, vad_filter=True, beam_size=5, **extra)
     words = [w for seg in segments for w in (seg.words or [])]
     if not words:
         # на тихой записи фильтр тишины (VAD) может выкинуть всю речь, пробуем без него
         log.info("Whisper: с VAD слов нет, пробую без VAD")
-        segments, info = _whisper.transcribe(audio, language=lang, word_timestamps=True, vad_filter=False)
+        segments, info = _whisper.transcribe(audio, language=lang, word_timestamps=True, vad_filter=False,
+                                             beam_size=5, **extra)
         words = [w for seg in segments for w in (seg.words or [])]
     log.info("Whisper: язык=%s (%.0f%%), слов=%d, текст: %s", info.language, info.language_probability * 100,
              len(words), "".join(w.word for w in words)[:300])
@@ -248,6 +258,47 @@ def download_audio_link(url: str, workdir: Path) -> Path:
 
 # ---------- Главная функция ----------
 
+def frame_sizes(path: Path, aspect: str) -> tuple[int, int, tuple[int, int]]:
+    """Размер итогового кадра (W, H) и размер, в который вписывается само видео."""
+    out = run([FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:stream_side_data=rotation",
+               "-of", "json", str(path)])
+    st = json.loads(out.stdout)["streams"][0]
+    w, h = st["width"], st["height"]
+    if any(abs(int(d.get("rotation", 0))) == 90 for d in st.get("side_data_list", [])):
+        w, h = h, w  # видео с телефона, снятое вертикально
+    if aspect in SIZES:
+        W, H = SIZES[aspect]
+    else:
+        scale = min(1.0, 1280 / max(h, 1))
+        W, H = int(w * scale) // 2 * 2, int(h * scale) // 2 * 2
+    k = min(W / w, H / h)
+    fit = (max(int(w * k) // 2 * 2, 2), max(int(h * k) // 2 * 2, 2))
+    return W, H, fit
+
+
+def overlay_slots(keywords: list[str], length: float, start: float, words: list | None, show: float = 2.5):
+    """Когда показывать каждое фото поверх видео: в момент, когда звучит ключевое слово, иначе равномерно."""
+    n = len(keywords)
+    show = min(show, length / max(n, 1) * 0.8)
+    slots = []
+    for i, kw in enumerate(keywords):
+        a = (i + 0.5) * length / n - show / 2
+        if kw and words:
+            stem = kw.lower().split()[0][:5]
+            hit = next((w[0] - start for w in words if w[2].strip().lower().startswith(stem) and w[0] >= start), None)
+            if hit is not None:
+                a = hit
+        a = max(0.0, min(a, length - show))
+        slots.append((a, a + show))
+    return slots
+
+
+def background_slots(n: int, length: float) -> list[tuple[float, float]]:
+    """Фоновые фото сменяют друг друга равными кусками."""
+    step = length / n
+    return [(i * step, (i + 1) * step if i < n - 1 else 1e9) for i in range(n)]
+
+
 def _cached_cut(src: Path, workdir: Path, duration: float, notes: list) -> Path:
     cut = workdir / "cut.mp4"
     info = workdir / "cut.json"
@@ -266,11 +317,12 @@ def _cached_cut(src: Path, workdir: Path, duration: float, notes: list) -> Path:
 
 
 def _cached_words(base: Path, workdir: Path, opt: EditOptions, on_step) -> list:
-    cache = workdir / f"words_{base.stem}_{opt.language}.json"
+    key = hashlib.md5(f"{WHISPER_MODEL}|{opt.language}|{opt.hotwords}".encode()).hexdigest()[:8]
+    cache = workdir / f"words_{base.stem}_{key}.json"
     if cache.exists():
         return json.loads(cache.read_text(encoding="utf-8"))
-    on_step("💬 Распознаю речь для субтитров...")
-    words = transcribe(base, opt.language)
+    on_step("💬 Распознаю речь...")
+    words = transcribe(base, opt.language, opt.hotwords)
     cache.write_text(json.dumps(words, ensure_ascii=False), encoding="utf-8")
     return words
 
@@ -300,6 +352,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     if opt.trim_start or opt.trim_end or (opt.max_len and length < duration):
         notes.append(f"⏱ Длина: {length:.1f} сек")
 
+    words = None
     subs = False
     if opt.subtitles:
         if not audio:
@@ -315,6 +368,33 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
             else:
                 notes.append("Субтитры не добавлены: не удалось распознать речь. Попробуй выбрать язык.")
 
+    # --- размеры кадра ---
+    W, H, fit = frame_sizes(base, opt.aspect)
+
+    # --- фото ---
+    photos = [Path(p) for p, _ in opt.photo_files if Path(p).exists()] if opt.photos else []
+    keywords = [k for p, k in opt.photo_files if Path(p).exists()] if opt.photos else []
+    if opt.photos and not photos:
+        notes.append("Фото не добавлены: нет ни одной картинки.")
+    if photos and words is None and audio and any(keywords):
+        words = _cached_words(base, workdir, opt, on_step)  # чтобы фото появлялись, когда о них говорят
+    video_src = base
+    if photos and opt.photo_mode == "background":
+        on_step("🖼 Меняю фон за человеком...")
+        slots = background_slots(len(photos), length)
+        key = hashlib.md5(json.dumps([str(base), opt.aspect, [str(p) for p in photos], start, length]).encode()).hexdigest()[:8]
+        video_src = workdir / f"bg_{key}.mp4"
+        if not video_src.exists():
+            try:
+                import bgswap
+                import mediapipe  # noqa: F401
+            except ImportError:
+                raise RuntimeError("Для фото фоном нужна библиотека mediapipe: pip install mediapipe")
+            bgswap.replace_background(base, video_src, (W, H), fit, photos, slots, start, length, on_step)
+        notes.append(f"🖼 Фон заменён на фото: {len(photos)} шт.")
+    elif photos:
+        notes.append(f"🖼 Фото поверх видео: {len(photos)} шт.")
+
     on_step("🎬 Собираю итоговое видео...")
     music = pick_music(opt) if opt.music else None
     if opt.music and not music:
@@ -326,18 +406,51 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     if music:
         notes.append(f"🎵 Музыка: {'твой звук' if opt.music_track == 'custom' else music.stem}")
 
+    # --- входы ffmpeg ---
+    # -ss/-t перед -i: ffmpeg берёт только нужный кусок, и время в нём начинается с 0 (как в subs.srt)
+    cut = ["-ss", f"{start:.3f}", "-t", f"{length:.3f}"]
+    inputs = [*cut, "-i", str(base.resolve())]
+    vid = aud = 0
+    if video_src != base:
+        inputs += ["-i", str(video_src.resolve())]  # уже вырезан нужный кусок
+        vid = 1
+    n_inputs = 1 + (vid > 0)
+    overlay_inputs = []
+    if photos and opt.photo_mode == "overlay":
+        for p in photos:
+            inputs += ["-loop", "1", "-t", f"{length:.3f}", "-i", str(p.resolve())]
+            overlay_inputs.append(n_inputs)
+            n_inputs += 1
+    music_idx = None
+    if music:
+        inputs += ["-stream_loop", "-1", "-i", str(music.resolve())]
+        music_idx = n_inputs
+        n_inputs += 1
+
     # --- видео ---
-    if opt.aspect in SIZES:
-        w, h = SIZES[opt.aspect]
+    if vid:  # фон уже заменён, кадр готового размера
+        vf = f"[{vid}:v]null"
+    elif opt.aspect in SIZES:
         # видео по центру, сверху и снизу — размытая копия (вместо чёрных полос)
-        vf = (f"[0:v]split[a][b];"
-              f"[a]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},boxblur=20:5[bg];"
-              f"[b]scale={w}:{h}:force_original_aspect_ratio=decrease[fg];"
+        vf = (f"[{vid}:v]split[a][b];"
+              f"[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=20:5[bg];"
+              f"[b]scale={fit[0]}:{fit[1]}[fg];"
               f"[bg][fg]overlay=(W-w)/2:(H-h)/2")
     else:
-        vf = "[0:v]scale=-2:'min(1280,ih)'"
+        vf = f"[{vid}:v]scale={W}:{H}"
     if opt.color:
         vf += "," + COLOR_PRESETS.get(opt.color_preset, COLOR_PRESETS["bright"])
+    if overlay_inputs:
+        slots = overlay_slots(keywords, length, start, words)
+        pw, ph = int(W * 0.72) // 2 * 2, int(H * 0.35) // 2 * 2  # фото не больше трети кадра по высоте
+        vf += "[base]"
+        last = "base"
+        for j, (idx, (a, b)) in enumerate(zip(overlay_inputs, slots)):
+            vf += (f";[{idx}:v]scale={pw}:{ph}:force_original_aspect_ratio=decrease,pad=iw+12:ih+12:6:6:white,format=rgba,"
+                   f"fade=t=in:st={a:.2f}:d=0.3:alpha=1,fade=t=out:st={max(b - 0.3, a):.2f}:d=0.3:alpha=1[p{j}];"
+                   f"[{last}][p{j}]overlay=(W-w)/2:H*0.06:enable='between(t,{a:.2f},{b:.2f})'[o{j}]")
+            last = f"o{j}"
+        vf += f";[{last}]null"
     if subs:
         vf += f",subtitles=subs.srt:force_style='{subtitle_style(opt)}'"
     if opt.fades:
@@ -345,24 +458,20 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     vf += ",setsar=1,format=yuv420p[v]"
 
     # --- звук ---
-    # -ss/-t перед -i: ffmpeg берёт только нужный кусок, и время в нём начинается с 0 (как в subs.srt)
-    inputs = ["-ss", f"{start:.3f}", "-t", f"{length:.3f}", "-i", str(base.resolve())]
     af = ""
     music_fx = f"afade=t=in:st=0:d=0.5,afade=t=out:st={max(length - 1.5, 0):.2f}:d=1.5"
-    if music:
-        inputs += ["-stream_loop", "-1", "-i", str(music.resolve())]
     if audio:
-        af = "[0:a]anull"
+        af = f"[{aud}:a]anull"
         if opt.fades:
             af += f",afade=t=in:st=0:d=0.5,afade=t=out:st={max(length - 0.5, 0):.2f}:d=0.5"
         if music:
             vol = MUSIC_VOLUME.get(opt.music_volume, 0.15)
-            af += (f"[voice];[1:a]volume={vol},{music_fx}[m];"
+            af += (f"[voice];[{music_idx}:a]volume={vol},{music_fx}[m];"
                    f"[voice][m]amix=inputs=2:duration=first:normalize=0")
         af += "[aout]"
     elif music:
         vol = MUSIC_VOLUME.get(opt.music_volume, 0.15) * 4
-        af = f"[1:a]volume={vol},{music_fx}[aout]"
+        af = f"[{music_idx}:a]volume={vol},{music_fx}[aout]"
 
     graph = vf + (";" + af if af else "")
     out = workdir / "result.mp4"

@@ -29,7 +29,8 @@ HELP = (
     "• обрежь первые 3 сек / последние 2 сек / сделай 30 сек\n"
     "• сделай квадрат / вертикально 9:16\n"
     "• ярче / тёплый цвет / чёрно-белое\n"
-    "• убери паузы / убери субтитры\n\n"
+    "• убери паузы / убери субтитры\n"
+    "• найди фото горы Алматы / убери фото / фото фоном\n\n"
     "Можно несколько правок сразу, каждую с новой строки."
 )
 
@@ -189,6 +190,18 @@ def apply_edits(text: str, o: EditOptions) -> list[str]:
                           else "bright")
                 o.color, o.color_preset = True, preset
                 done.append(f"цвет: {preset}")
+
+        # --- фото ---
+        if re.search(r"фото|картинк", t):
+            if re.search(REMOVE, t):
+                o.photos = False
+                done.append("убираю фото")
+            elif re.search(r"(фон|сзади|за мной)", t):
+                o.photo_mode, o.photos = "background", bool(o.photo_files)
+                done.append("фото фоном")
+            elif re.search(r"(поверх|сверху|всплыва)", t):
+                o.photo_mode, o.photos = "overlay", bool(o.photo_files)
+                done.append("фото поверх видео")
 
         # --- паузы и переходы ---
         if re.search(r"пауз", t):

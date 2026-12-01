@@ -3,3 +3,4 @@ faster-whisper>=1.1
 python-dotenv>=1.0
 numpy
 yt-dlp
+mediapipe

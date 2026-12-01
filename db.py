@@ -15,6 +15,11 @@ conn.executescript(
         used_today INTEGER NOT NULL DEFAULT 0,
         day        TEXT
     );
+    CREATE TABLE IF NOT EXISTS user_words (
+        user_id INTEGER,
+        word    TEXT,
+        PRIMARY KEY (user_id, word)
+    );
     CREATE TABLE IF NOT EXISTS payments (
         id         INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id    INTEGER,
@@ -103,4 +108,21 @@ def save_payment(user_id: int, product: str, stars: int, charge_id: str):
         "INSERT INTO payments (user_id, product, stars, charge_id, created) VALUES (?, ?, ?, ?, ?)",
         (user_id, product, stars, charge_id, datetime.now().isoformat(timespec="seconds")),
     )
+    conn.commit()
+
+
+# ---------- словарь имён и слов для распознавания речи ----------
+
+def get_words(user_id: int) -> list[str]:
+    return [r["word"] for r in conn.execute("SELECT word FROM user_words WHERE user_id = ? ORDER BY rowid", (user_id,))]
+
+
+def add_words(user_id: int, words: list[str]):
+    conn.executemany("INSERT OR IGNORE INTO user_words (user_id, word) VALUES (?, ?)",
+                     [(user_id, w.strip()) for w in words if w.strip()])
+    conn.commit()
+
+
+def del_word(user_id: int, word: str):
+    conn.execute("DELETE FROM user_words WHERE user_id = ? AND lower(word) = lower(?)", (user_id, word))
     conn.commit()

@@ -11,13 +11,14 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup,
-                           LabeledPrice, Message, PreCheckoutQuery)
+                           LabeledPrice, Message, PreCheckoutQuery, ReactionTypeEmoji)
 
 import db
 import edits
 import editor
+import photos
 import plans
-from config import ADMIN_IDS, BOT_TOKEN, LOCAL_API_URL, MAX_DOWNLOAD_MB, MAX_UPLOAD_MB, WORK_DIR, WORKERS
+from config import ADMIN_IDS, BOT_TOKEN, DICTIONARY_FILE, LOCAL_API_URL, MAX_DOWNLOAD_MB, MAX_UPLOAD_MB, WORK_DIR, WORKERS
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("motionbot")
@@ -42,6 +43,7 @@ class Session:
     options: editor.EditOptions = field(default_factory=editor.EditOptions)
     quiz: list = field(default_factory=list)  # оставшиеся вопросы опроса
     awaiting_music: bool = False  # ждём ссылку или аудиофайл
+    awaiting_photos: str = ""  # "user" — ждём фото от клиента, "web" — ждём, что искать
     use_credit: bool = False
     has_result: bool = False  # ролик уже был готов, дальше идут правки
     busy: bool = False
@@ -78,6 +80,12 @@ def questions_for(option: str) -> list:
              tracks + [("🎲 Случайную", "random"), ("🔗 Свою: ссылка или файл", "custom")]),
             ("music_volume", "🔊 Насколько громко?", [("Тихо", "low"), ("Средне", "mid"), ("Громко", "high")]),
         ]
+    if option == "photos":
+        return [
+            ("photo_mode", "🖼 Как показывать фото?",
+             [("Поверх видео (всплывают)", "overlay"), ("Фоном за человеком", "background")]),
+            ("photo_source", "📥 Откуда взять фото?", [("📤 Пришлю сам", "user"), ("🔎 Найди в интернете", "web")]),
+        ]
     if option == "color":
         return [("color_preset", "🎨 Какой цвет картинки?",
                  [("✨ Ярко и сочно", "bright"), ("🌅 Тёплый", "warm"), ("❄️ Холодный", "cold"),
@@ -99,7 +107,8 @@ def main_menu(o: editor.EditOptions) -> InlineKeyboardMarkup:
          b(text=f"{onoff(o.subtitles)} Субтитры", callback_data="opt:subtitles")],
         [b(text=f"{onoff(o.music)} Музыка", callback_data="opt:music"),
          b(text=f"{onoff(o.fades)} Плавные переходы", callback_data="opt:fades")],
-        [b(text=f"{onoff(o.color)} Цветокоррекция", callback_data="opt:color")],
+        [b(text=f"{onoff(o.color)} Цветокоррекция", callback_data="opt:color"),
+         b(text=f"{onoff(o.photos)} Фото", callback_data="opt:photos")],
         [b(text=f"📐 Формат: {aspect}", callback_data="cycle:aspect"),
          b(text=f"⏱ Длина: {length}", callback_data="cycle:max_len")],
         [b(text="▶️ Начать монтаж", callback_data="go"),
@@ -113,6 +122,15 @@ MENU_TEXT = "Отметь, что сделать с видео (✅ = включ
 
 def render(s: Session) -> tuple[str, InlineKeyboardMarkup]:
     """Что показать сейчас: текущий вопрос опроса или главное меню."""
+    if s.awaiting_photos == "user":
+        n = len(s.options.photo_files)
+        return (f"📤 Пришли фото (можно несколько сразу). Получено: {n}.\nКогда закончишь, нажми «Готово».",
+                InlineKeyboardMarkup(inline_keyboard=[[b(text="✅ Готово", callback_data="photos_done"),
+                                                       b(text="← Отмена", callback_data="photos_cancel")]]))
+    if s.awaiting_photos == "web":
+        return ("🔎 Напиши, какие фото найти. Можно несколько через запятую, например:\n«горы Алматы, кофе, ноутбук»\n\n"
+                "Фото появятся в моменты, когда в видео звучат эти слова.",
+                InlineKeyboardMarkup(inline_keyboard=[[b(text="← Отмена", callback_data="photos_cancel")]]))
     if s.awaiting_music:
         return ("🔗 Пришли ссылку на звук (TikTok, YouTube, SoundCloud, Instagram) или отправь аудиофайл.",
                 InlineKeyboardMarkup(inline_keyboard=[[b(text="← Выбрать из наших треков", callback_data="music_back")]]))
@@ -152,8 +170,9 @@ async def cmd_start(message: Message):
         "💬 добавлю субтитры (русский и казахский)\n"
         "📐 сделаю вертикальный формат 9:16\n"
         "🎵 добавлю музыку (нашу или твою по ссылке), 🎨 цвет, ✨ плавное начало и конец\n\n"
+        "🖼 добавлю фото (твои или найду в интернете) поверх видео или фоном за тобой\n\n"
         "А потом можно просто написать правки: «субтитры больше», «убери музыку», «обрежь первые 3 сек».\n\n"
-        "Тарифы: /plans  ·  Мой тариф: /me"
+        "Словарь имён для субтитров: /words\nТарифы: /plans  ·  Мой тариф: /me"
     )
 
 
@@ -312,6 +331,26 @@ async def on_answer(call: CallbackQuery):
         setattr(s.options, field_name, value)
         if field_name == "music_track" and value == "custom":
             s.awaiting_music = True
+        if field_name == "photo_source":
+            s.awaiting_photos = value
+    elif field_name == "photo_source":
+        s.awaiting_photos = s.options.photo_source
+    await show(call, s)
+    await call.answer()
+
+
+@dp.callback_query(F.data.in_({"photos_done", "photos_cancel"}))
+async def on_photos_done(call: CallbackQuery):
+    s = get_session(call)
+    if not s:
+        await call.answer()
+        return
+    if call.data == "photos_done" and not s.options.photo_files:
+        await call.answer("Ты ещё не прислал ни одного фото", show_alert=True)
+        return
+    s.awaiting_photos = ""
+    if call.data == "photos_cancel" and not s.options.photo_files:
+        s.options.photos = False
     await show(call, s)
     await call.answer()
 
@@ -363,6 +402,7 @@ async def start_job(s: Session):
             return
         s.use_credit = use_credit
         db.consume(s.user_id, use_credit)
+    s.options.hotwords = " ".join(dictionary_words(s.user_id))
     s.busy = True
     await queue.put(s)
     await bot.send_message(s.chat_id, f"⏳ Видео в очереди (место: {queue.qsize()}). Пришлю, когда будет готово.")
@@ -382,7 +422,7 @@ async def on_settings(call: CallbackQuery):
     if not s:
         await call.answer("Видео уже удалено, отправь его заново", show_alert=True)
         return
-    s.quiz, s.awaiting_music = [], False
+    s.quiz, s.awaiting_music, s.awaiting_photos = [], False, ""
     text, kb = render(s)
     await call.message.answer(text, reply_markup=kb)
     await call.answer()
@@ -447,11 +487,22 @@ async def on_text(message: Message):
         await set_custom_music(message, s, path)
         return
 
+    m = re.search(r"(?:найди|добавь|поищи)\s+фото\s+(.+)", message.text, re.IGNORECASE)
+    if s.awaiting_photos == "web" or m:
+        if s.busy:
+            await message.answer("Подожди, я ещё монтирую 🙂")
+            return
+        await search_and_add_photos(message, s, m.group(1) if m else message.text)
+        return
+
     if s.busy:
         await message.answer("Подожди, я ещё монтирую 🙂 Правки можно написать после.")
         return
 
+    old_replacements = len(s.options.replacements)
     done = edits.apply_edits(message.text, s.options)
+    for _, new in s.options.replacements[old_replacements:]:
+        db.add_words(s.user_id, [new])  # «замени Маша на Магжан» — запоминаем Магжан на будущее
     if not done:
         await message.answer("Не понял правку 🤔\n\n" + edits.HELP)
         return
@@ -462,6 +513,97 @@ async def on_text(message: Message):
         return
     await message.answer("Понял: " + ", ".join(done) + ". Перемонтирую...")
     await start_job(s)
+
+
+# ---------- Фото ----------
+
+async def search_and_add_photos(message: Message, s: Session, text: str):
+    queries = [q.strip() for q in re.split(r"[,\n]+", text) if q.strip()][:8]
+    status = await message.answer("🔎 Ищу фото...")
+    per_query = 2 if len(queries) == 1 else 1
+    found = 0
+    for q in queries:
+        paths = await asyncio.to_thread(photos.search_photos, q, per_query, s.workdir / "photos",
+                                        len(s.options.photo_files))
+        s.options.photo_files += [[str(p), q] for p in paths]
+        found += len(paths)
+    if not found:
+        await status.edit_text("😔 Ничего не нашёл. Попробуй другие слова или пришли фото сам.")
+        return
+    await status.edit_text(f"✅ Нашёл фото: {found}.")
+    s.options.photos = True
+    s.awaiting_photos = ""
+    if s.has_result:
+        await message.answer("Перемонтирую с фото...")
+        await start_job(s)
+        return
+    text, kb = render(s)
+    await message.answer(text, reply_markup=kb)
+
+
+@dp.message(F.photo | (F.document & F.document.mime_type.startswith("image/")))
+async def on_photo(message: Message):
+    s = sessions.get(message.from_user.id)
+    if not s:
+        await message.answer("Сначала отправь видео, потом фото для него.")
+        return
+    folder = s.workdir / "photos"
+    folder.mkdir(exist_ok=True)
+    name = uuid.uuid4().hex[:8]  # несколько фото альбомом приходят одновременно, имена не должны совпасть
+    raw, path = folder / f"upload_{name}", folder / f"{name}.jpg"
+    file_id = message.photo[-1].file_id if message.photo else message.document.file_id
+    await bot.download(file_id, destination=raw)
+    await asyncio.to_thread(photos.to_jpg, raw, path)
+    raw.unlink(missing_ok=True)
+    s.options.photo_files.append([str(path), (message.caption or "").strip()])
+    s.options.photos = True
+    try:
+        await message.react([ReactionTypeEmoji(emoji="👍")])
+    except Exception:
+        pass
+    if not s.awaiting_photos:
+        s.awaiting_photos = "user"
+        text, kb = render(s)
+        await message.answer(text, reply_markup=kb)
+
+
+# ---------- Словарь имён и слов для распознавания ----------
+
+def dictionary_words(user_id: int) -> list[str]:
+    common = []
+    if DICTIONARY_FILE.exists():
+        common = [w.strip() for w in DICTIONARY_FILE.read_text(encoding="utf-8").splitlines()
+                  if w.strip() and not w.startswith("#")]
+    return list(dict.fromkeys(common + db.get_words(user_id)))
+
+
+@dp.message(Command("words"))
+async def cmd_words(message: Message):
+    words = db.get_words(message.from_user.id)
+    await message.answer(
+        "📖 Твой словарь (имена и слова, которые я должен узнавать в речи):\n"
+        + (", ".join(words) if words else "пока пусто")
+        + "\n\nДобавить: /addword Магжан Алматы\nУдалить: /delword Магжан\n\n"
+          "Если я ошибся в субтитрах, напиши «замени Маша на Магжан» — исправлю и запомню слово."
+    )
+
+
+@dp.message(Command("addword"))
+async def cmd_addword(message: Message):
+    words = (message.text or "").split()[1:]
+    if not words:
+        await message.answer("Напиши слова после команды, например: /addword Магжан Алматы")
+        return
+    db.add_words(message.from_user.id, words)
+    await message.answer("✅ Запомнил: " + ", ".join(words) + "\nДля уже готового видео отправь его заново, "
+                         "чтобы речь распозналась с новыми словами.")
+
+
+@dp.message(Command("delword"))
+async def cmd_delword(message: Message):
+    for w in (message.text or "").split()[1:]:
+        db.del_word(message.from_user.id, w)
+    await message.answer("Готово. Словарь: /words")
 
 
 # ---------- Обработка очереди ----------
