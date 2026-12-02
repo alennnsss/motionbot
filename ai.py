@@ -8,6 +8,7 @@
 Если Ollama не установлена, бот работает как раньше (правила из edits.py).
 """
 
+import base64
 import json
 import logging
 import time
@@ -15,38 +16,44 @@ import urllib.request
 
 import styles
 import subs
-from config import OLLAMA_MODEL, OLLAMA_URL
+from config import OLLAMA_MODEL, OLLAMA_URL, OLLAMA_VISION_MODEL
 
 log = logging.getLogger("motionbot.ai")
-_checked = (0.0, False)
+_checked = {}  # модель → (когда проверяли, есть ли)
 
 
-def available() -> bool:
+def available(model: str = OLLAMA_MODEL) -> bool:
     """Запущена ли Ollama и скачана ли модель. Проверяем не чаще раза в минуту."""
-    global _checked
-    if time.time() - _checked[0] < 60:
-        return _checked[1]
+    if not model:
+        return False
+    when, ok = _checked.get(model, (0.0, False))
+    if time.time() - when < 60:
+        return ok
     ok = False
     try:
         with urllib.request.urlopen(f"{OLLAMA_URL}/api/tags", timeout=1.5) as r:
             names = [m["name"] for m in json.loads(r.read()).get("models", [])]
-        ok = any(n == OLLAMA_MODEL or n.split(":")[0] == OLLAMA_MODEL for n in names)
+        ok = any(n == model or n.split(":")[0] == model for n in names)
         if not ok:
-            log.warning("Ollama работает, но модели %s нет. Скачай: ollama pull %s", OLLAMA_MODEL, OLLAMA_MODEL)
+            log.warning("Ollama работает, но модели %s нет. Скачай: ollama pull %s", model, model)
     except Exception:
         pass
-    _checked = (time.time(), ok)
+    _checked[model] = (time.time(), ok)
     return ok
 
 
-def ask_json(system: str, user: str, timeout: int = 120, examples: list | None = None) -> dict:
-    """examples: [(вопрос, ответ)] — образцы, как отвечать (few-shot), идут перед настоящим вопросом."""
+def ask_json(system: str, user: str, timeout: int = 120, examples: list | None = None,
+             model: str = OLLAMA_MODEL, images: list | None = None) -> dict:
+    """examples: [(вопрос, ответ)] — образцы, как отвечать (few-shot), идут перед настоящим вопросом.
+    images: картинки (base64) к вопросу — для модели, которая видит."""
     shots = [{"role": r, "content": c} for q, a in examples or [] for r, c in (("user", q), ("assistant", a))]
+    question = {"role": "user", "content": user, **({"images": images} if images else {})}
     body = json.dumps({
-        "model": OLLAMA_MODEL,
-        "messages": [{"role": "system", "content": system}, *shots, {"role": "user", "content": user}],
+        "model": model,
+        "messages": [{"role": "system", "content": system}, *shots, question],
         "format": "json",
         "stream": False,
+        "think": False,  # рассуждения вслух не нужны, нужен короткий JSON
         "options": {"temperature": 0.2},
     }).encode()
     req = urllib.request.Request(f"{OLLAMA_URL}/api/chat", data=body, headers={"Content-Type": "application/json"})
@@ -212,7 +219,8 @@ PLAN_SYSTEM = (
     "- первая фраза — с перебивкой, если она про предмет (дом, товар, место), а не про человека;\n"
     "- layout \"full\" — на весь экран, когда фраза описывает то, что можно показать; \"top\" — сверху, "
     "когда человек объясняет, а картинка поясняет;\n"
-    "- query — 2-5 слов на английском для фотостока: конкретный предмет из фразы, а не абстракция;\n"
+    "- query — 2-4 слова на английском для фотостока: конкретный предмет из фразы, а не абстракция и не настроение "
+    "(\"panoramic window\", а не \"large floor to ceiling windows morning view\");\n"
     "- карточка — только для числа, даты, цены, термина или перевода, до 5 слов, на языке ролика, редко (1-3 на ролик);\n"
     "- не выдумывай фактов, которых нет во фразе.\n"
     "Ответь JSON: {\"broll\": [{\"phrase\": номер, \"layout\": \"full\"|\"top\", \"query\": \"...\"}], "
@@ -259,6 +267,21 @@ def clean_plan(data: dict, sents: list[dict]) -> dict:
                 cards.append([it["phrase"], text])
     # человек в кадре хотя бы половину времени: перебивка ~3 сек, значит не больше одной на 6 сек
     return {"broll": broll[:max(1, int(length / 6))], "cards": cards[:3]}
+
+
+def image_matches(path, query: str) -> bool | None:
+    """Показывает найденное фото модели, которая видит: правда ли на нём то, что искали.
+    None — проверить нечем (модели нет), тогда берём фото без проверки, как раньше."""
+    if not available(OLLAMA_VISION_MODEL):
+        return None
+    data = ask_json(
+        "Ты проверяешь фото для перебивки в рекламном ролике. Ответь, видно ли на фото то, что описано в запросе, "
+        "как главный предмет кадра. Водяные знаки, коллажи, схемы и скриншоты — не подходят. "
+        "Ответь JSON: {\"match\": true или false}.",
+        f"Запрос: {query}", timeout=60, model=OLLAMA_VISION_MODEL,
+        images=[base64.b64encode(open(path, "rb").read()).decode()],
+    )
+    return data.get("match") is True
 
 
 # ---------- 3. Фото по смыслу речи ----------

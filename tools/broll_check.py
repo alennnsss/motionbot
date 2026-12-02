@@ -30,7 +30,7 @@ with tempfile.TemporaryDirectory() as tmp:
     editor._cached_words = lambda *a: [[0.2, 0.6, " Дом"], [0.7, 1.4, " в горах."], [2.0, 2.6, " С 1947"], [2.7, 3.5, " года."]]
     editor.ai.available = lambda: True
     editor.ai.edit_plan = lambda sents: {"broll": [[0, "full", "house"]], "cards": [[1, "с 1947 года"]]}
-    editor.photo_search.search_photos = lambda q, n, dest, k: [T / "tall.jpg"]
+    editor.photo_search.search_photos = lambda q, n, dest, k, check=None: [T / "tall.jpg"]
     wd = T / "plan"
     wd.mkdir()
     out, notes = editor.process(T / "base.mp4", wd, editor.EditOptions(aspect="9:16", subtitles=True, ai_plan=True))

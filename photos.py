@@ -37,10 +37,21 @@ def _pexels(query: str, n: int) -> list[str]:
 
 
 def _openverse(query: str, n: int) -> list[str]:
-    q = urllib.parse.urlencode({"q": query, "page_size": n * 3, "mature": "false", "license_type": "commercial"})
+    # flickr отдаёт ботам 403 — не тратим на него попытки
+    q = urllib.parse.urlencode({"q": query, "page_size": max(n * 3, 12), "mature": "false",
+                                "license_type": "commercial", "excluded_source": "flickr"})
     data = _get_json(f"https://api.openverse.org/v1/images/?{q}")
-    urls = [r["url"] for r in data.get("results", []) if r.get("url", "").lower().split("?")[0].endswith((".jpg", ".jpeg", ".png"))]
-    return urls[:n]
+    stems = {w[:5] for w in re.findall(r"[a-zа-яё0-9]+", query.lower()) if len(w) > 2}
+    ranked = []
+    for r in data.get("results", []):
+        url = r.get("url", "")
+        if "staticflickr" in url or not url.lower().split("?")[0].endswith((".jpg", ".jpeg", ".png")):
+            continue
+        text = " ".join([r.get("title") or ""] + [t.get("name", "") for t in r.get("tags") or []]).lower()
+        hits = sum(1 for st in stems if st in text)
+        if hits:  # в названии и тегах нет ни одного слова запроса — почти наверняка не то (ночные бабочки на «навес»)
+            ranked.append((-hits, len(ranked), url))
+    return [url for _, _, url in sorted(ranked)][:n]
 
 
 def _wikimedia(query: str, n: int) -> list[str]:
@@ -60,35 +71,44 @@ def to_jpg(src: Path, dst: Path):
                     "-frames:v", "1", "-q:v", "3", str(dst)], check=True)
 
 
-def search_photos(query: str, n: int, dest: Path, start_index: int = 0) -> list[Path]:
-    """Ищет и скачивает до n фото по запросу. Возвращает пути к jpg."""
+def search_photos(query: str, n: int, dest: Path, start_index: int = 0, check=None) -> list[Path]:
+    """Ищет и скачивает до n фото по запросу. Возвращает пути к jpg.
+    check(путь) → False отбрасывает фото (например, ИИ видит, что на нём не то); тогда берём следующее,
+    а когда у источника кончились варианты или они не скачиваются — идём к следующему источнику."""
     dest.mkdir(parents=True, exist_ok=True)
     sources = ([_pexels] if PEXELS_API_KEY else []) + [_openverse, _wikimedia]
-    urls = []
+    want = n * 4 if check else n  # с проверкой берём запас кандидатов
+    result, tried = [], 0
     for source in sources:
         try:
-            urls = source(query, n)
+            urls = source(query, want)
         except Exception as e:
             log.warning("Поиск фото (%s) не сработал: %s", source.__name__, e)
             continue
-        if urls:
-            log.info("Фото по запросу «%s» нашлись через %s", query, source.__name__)
-            break
-
-    result = []
-    for i, url in enumerate(urls):
-        raw = dest / f"raw_{start_index}_{i}"
-        out = dest / f"web_{start_index}_{i}.jpg"
-        try:
-            req = urllib.request.Request(url, headers=HEADERS)
-            with urllib.request.urlopen(req, timeout=30) as r:
-                raw.write_bytes(r.read())
-            to_jpg(raw, out)
+        for url in urls:
+            if len(result) >= n or tried >= 8:  # не больше 8 скачиваний и проверок на один запрос
+                return result
+            tried += 1
+            raw = dest / f"raw_{start_index}_{tried}"
+            out = dest / f"web_{start_index}_{len(result)}.jpg"
+            try:
+                req = urllib.request.Request(url, headers=HEADERS)
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    raw.write_bytes(r.read())
+                to_jpg(raw, out)
+            except Exception as e:
+                log.warning("Не скачалось фото %s: %s", url, e)
+                continue
+            finally:
+                raw.unlink(missing_ok=True)
+            if check and check(out) is False:
+                log.info("Фото %s не подходит к «%s», ищу дальше", url, query)
+                out.unlink(missing_ok=True)
+                continue
+            log.info("Фото по запросу «%s» взял из %s", query, source.__name__)
             result.append(out)
-        except Exception as e:
-            log.warning("Не скачалось фото %s: %s", url, e)
-        finally:
-            raw.unlink(missing_ok=True)
+        if len(result) >= n:
+            break
     return result
 
 

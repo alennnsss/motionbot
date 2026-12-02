@@ -55,6 +55,29 @@ for q, a in examples:
     got = ai.clean_plan(plan, ex_sents)
     assert got["broll"] == [[b["phrase"], b["layout"], b["query"]] for b in plan["broll"]], got
     assert got["cards"] == [[c["phrase"], c["text"]] for c in plan["cards"]], got
-print("ok: импорт, меню, правки, проверка ответов ИИ, образцы плана")
+# поиск фото: неподходящее (по проверке ИИ) и нескачавшееся пропускаем, идём к следующему источнику
+import tempfile  # noqa: E402
+
+import photos  # noqa: E402
+from config import FFMPEG  # noqa: E402
+
+with tempfile.TemporaryDirectory() as tmp:
+    T = Path(tmp)
+    for name, color in (("road", "gray"), ("window", "blue")):
+        subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", f"color=c={color}:s=64x64",
+                        "-frames:v", "1", str(T / f"{name}.jpg")], check=True)
+    photos._openverse = lambda q, n: [(T / "missing.jpg").as_uri(), (T / "road.jpg").as_uri()]
+    photos._wikimedia = lambda q, n: [(T / "window.jpg").as_uri()]
+    seen = []
+
+    def blue_only(path):  # «ИИ»: подходит только синяя картинка
+        seen.append(path.name)
+        return photos.Image.open(path).convert("RGB").getpixel((5, 5))[2] > 150
+
+    got = photos.search_photos("panoramic window", 1, T / "out", 7, check=blue_only)
+    assert len(got) == 1 and photos.Image.open(got[0]).convert("RGB").getpixel((5, 5))[2] > 150, got
+    assert len(seen) == 2, seen  # серую отбросили, синюю взяли из следующего источника
+    assert photos.search_photos("x", 1, T / "out2", 8, check=lambda p: False) == []  # ничего не подошло — без фото
+print("ok: импорт, меню, правки, проверка ответов ИИ, образцы плана, поиск фото с проверкой")
 
 sys.exit(subprocess.call([sys.executable, str(ROOT / "tools" / "broll_check.py")]))

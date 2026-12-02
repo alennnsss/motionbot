@@ -909,7 +909,7 @@ async def search_and_add_photos(message: Message, s: Session, text: str):
     found = 0
     for q in queries:
         paths = await asyncio.to_thread(photos.search_photos, q, per_query, s.workdir / "photos",
-                                        len(s.options.photo_files))
+                                        len(s.options.photo_files), editor.photo_check(q))
         s.options.photo_files += [[str(p), q] for p in paths]
         found += len(paths)
     if not found:

@@ -342,7 +342,7 @@ def auto_photos(base: Path, workdir: Path, opt: EditOptions, on_step, notes: lis
         log.warning("ИИ не смог подобрать фото: %s", e)
         return
     for i, (query, word) in enumerate(ideas):
-        for path in photo_search.search_photos(query, 1, workdir / "photos", 100 + i):
+        for path in photo_search.search_photos(query, 1, workdir / "photos", 100 + i, check=photo_check(query)):
             opt.photo_files.append([str(path), word])
 
 
@@ -477,6 +477,17 @@ def zoom_expr(lines: list[list], length: float) -> str | None:
     return f"(1+0.1*({'+'.join(parts)}))" if parts else None
 
 
+def photo_check(query: str):
+    """Проверка фото моделью, которая видит. Ошибка проверки — не повод терять фото: берём без проверки."""
+    def check(path: Path):
+        try:
+            return ai.image_matches(path, query)
+        except Exception as e:
+            log.warning("ИИ не проверил фото: %s", e)
+            return None
+    return check
+
+
 def ai_plan(workdir: Path, opt: EditOptions, words, start: float, end: float, use_ai: bool, on_step, notes: list):
     """План ИИ → перебивки [(файл, раскладка, начало, конец)] и карточки [(начало, конец, текст)], время от начала куска."""
     if not opt.ai_plan:
@@ -496,7 +507,8 @@ def ai_plan(workdir: Path, opt: EditOptions, words, start: float, end: float, us
         s = by_id[i]
         key = int(hashlib.md5(query.encode()).hexdigest()[:7], 16)  # одно и то же фото при правках, без повторной загрузки
         cached = workdir / "plan" / f"web_{key}_0.jpg"
-        found = [cached] if cached.exists() else photo_search.search_photos(query, 1, workdir / "plan", key)
+        found = [cached] if cached.exists() else photo_search.search_photos(query, 1, workdir / "plan", key,
+                                                                            check=photo_check(query))
         if found:
             a = max(s["start"] - start, 0)
             media.append((found[0], layout, a, min(a + 3.0, length)))

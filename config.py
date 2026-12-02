@@ -41,6 +41,8 @@ PEXELS_API_KEY = os.getenv("PEXELS_API_KEY", "").strip()
 # Бесплатная локальная ИИ-модель (Ollama). Если Ollama не запущена, бот работает без неё.
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434").rstrip("/")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
+# Модель, которая видит картинки: проверяет, что найденное фото правда про то, что искали (пусто = не проверять)
+OLLAMA_VISION_MODEL = os.getenv("OLLAMA_VISION_MODEL", "qwen3.5:9b").strip()
 
 # Админ-панель: http://localhost:8080 (пусто = выключена)
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "").strip()
