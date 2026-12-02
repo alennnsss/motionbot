@@ -181,6 +181,7 @@ def main_menu(o: editor.EditOptions) -> InlineKeyboardMarkup:
          b(text=f"{onoff(o.autozoom)} Автозум", callback_data="opt:autozoom")],
         [b(text=f"{onoff(o.hook)} Заголовок в начале", callback_data="opt:hook"),
          b(text=f"{onoff(o.audio_clean)} Чистый звук", callback_data="opt:audio_clean")],
+        [b(text=f"{onoff(o.ai_plan)} 🎬 Монтаж как у агентства (ИИ)", callback_data="opt:ai_plan")],
         [b(text=f"{onoff(o.cta)} Финальный слайд", callback_data="opt:cta"),
          b(text=f"{onoff(o.smart_cut)} 🤖 Лучший момент", callback_data="opt:smart_cut")],
         [b(text=f"{onoff(o.term_images)} 🧠 Картинки к словам (C++, Python, Алматы…)", callback_data="opt:term_images")],
@@ -446,6 +447,8 @@ async def on_option(call: CallbackQuery):
             s.quiz = questions_for(name)  # включили опцию — задаём вопросы
         if name == "smart_cut" and o.smart_cut and not o.max_len:
             o.max_len = 60  # лучший момент имеет смысл только с ограничением длины
+        if name == "ai_plan" and o.ai_plan and not ai.available():
+            await call.answer("ИИ (Ollama) не запущен на компьютере, без него перебивки по смыслу не поставлю.", show_alert=True)
         if name == "smart_cut" and o.smart_cut and not ai.available():
             await call.answer("ИИ (Ollama) не запущен на компьютере. Без него возьму начало видео.", show_alert=True)
     else:

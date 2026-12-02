@@ -93,6 +93,7 @@ FIELDS = {
     "cta": "bool — финальный слайд с призывом",
     "cta_text": "str — текст финального слайда",
     "cta_bg": "цвет фона финального слайда, как sub_color",
+    "ai_plan": "bool — монтаж как у агентства: ИИ сам ставит перебивки и инфо-карточки",
 }
 
 EDIT_SYSTEM = (
@@ -198,6 +199,54 @@ def best_clip(words: list, max_len: float) -> tuple[float, float] | None:
         last -= 1
         end = sents[last]["end"] + 0.3
     return start, min(end, start + max_len)
+
+
+# ---------- 2б. План монтажа: перебивки и карточки ----------
+
+PLAN_SYSTEM = (
+    "Ты монтажёр рекламных Reels для агентства. Тебе дают фразы ролика с номерами и временем. Реши, где показать "
+    "перебивку вместо говорящего человека и где поставить инфо-карточку. Правила:\n"
+    "- перебивка примерно на каждой второй-третьей фразе, но человек должен быть в кадре не меньше половины времени;\n"
+    "- первая фраза — с перебивкой, если она про предмет (дом, товар, место), а не про человека;\n"
+    "- layout \"full\" — на весь экран, когда фраза описывает то, что можно показать; \"top\" — сверху, "
+    "когда человек объясняет, а картинка поясняет;\n"
+    "- query — 2-5 слов на английском для фотостока: конкретный предмет из фразы, а не абстракция;\n"
+    "- карточка — только для числа, даты, цены, термина или перевода, до 5 слов, редко (1-3 на ролик);\n"
+    "- не выдумывай фактов, которых нет во фразе.\n"
+    "Ответь JSON: {\"broll\": [{\"phrase\": номер, \"layout\": \"full\"|\"top\", \"query\": \"...\"}], "
+    "\"cards\": [{\"phrase\": номер, \"text\": \"...\"}]}."
+)
+
+
+def edit_plan(sents: list[dict]) -> dict:
+    """Перебивки и карточки по фразам. Возвращает {"broll": [[номер, layout, запрос]], "cards": [[номер, текст]]}."""
+    if not sents:
+        return {"broll": [], "cards": []}
+    short = [{"i": s["i"], "t": f'{s["start"]:.0f}-{s["end"]:.0f}', "text": s["text"]} for s in sents]
+    data = ask_json(PLAN_SYSTEM, json.dumps(short, ensure_ascii=False)[:7000])
+    return clean_plan(data, sents)
+
+
+def clean_plan(data: dict, sents: list[dict]) -> dict:
+    """Проверяем ответ ИИ: номера фраз, варианты, длина текста, не больше перебивок, чем нужно."""
+    ids = {s["i"] for s in sents}
+    length = sents[-1]["end"] - sents[0]["start"]
+    broll, cards, used = [], [], set()
+    for it in (data.get("broll") if isinstance(data, dict) else None) or []:
+        if not isinstance(it, dict):
+            continue
+        i, layout, query = it.get("phrase"), it.get("layout"), it.get("query")
+        if (isinstance(i, int) and i in ids and i not in used and layout in ("full", "top")
+                and isinstance(query, str) and query.strip()):
+            broll.append([i, layout, query.strip()[:80]])
+            used.add(i)
+    for it in (data.get("cards") if isinstance(data, dict) else None) or []:
+        if isinstance(it, dict) and isinstance(it.get("phrase"), int) and it["phrase"] in ids:
+            text = str(it.get("text") or "").strip()
+            if text and len(text) <= 40:
+                cards.append([it["phrase"], text])
+    # человек в кадре хотя бы половину времени: перебивка ~3 сек, значит не больше одной на 6 сек
+    return {"broll": broll[:max(1, int(length / 6))], "cards": cards[:3]}
 
 
 # ---------- 3. Фото по смыслу речи ----------

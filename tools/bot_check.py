@@ -31,6 +31,19 @@ for text, field, value in [("поставь фото на весь экран", 
 # ответы ИИ проверяются до применения
 assert ai._valid("photo_style", "top", "card") == "top"
 assert ai._valid("photo_style", "sideways", "card") is None
+# план монтажа: мусор от ИИ отбрасывается, перебивок не больше одной на 6 сек
+sents = [{"i": i, "start": i * 3.0, "end": i * 3.0 + 2.5, "text": f"фраза {i}"} for i in range(6)]  # 17.5 сек
+plan = ai.clean_plan({"broll": [{"phrase": 0, "layout": "full", "query": "house"},
+                                {"phrase": 0, "layout": "top", "query": "dup"},      # фраза уже занята
+                                {"phrase": 99, "layout": "full", "query": "x"},        # нет такой фразы
+                                {"phrase": 2, "layout": "diagonal", "query": "x"},     # нет такой раскладки
+                                {"phrase": 3, "layout": "top", "query": "plan"},
+                                {"phrase": 4, "layout": "full", "query": "roof"},
+                                {"phrase": 5, "layout": "full", "query": "door"}],
+                      "cards": [{"phrase": 1, "text": "1947"}, {"phrase": 2, "text": "слишком " * 10}, "junk"]}, sents)
+assert plan["broll"] == [[0, "full", "house"], [3, "top", "plan"]], plan  # 17.5 сек → не больше 2
+assert plan["cards"] == [[1, "1947"]], plan
+assert ai.clean_plan("not a dict", sents) == {"broll": [], "cards": []}
 print("ok: импорт, меню, правки, проверка ответов ИИ")
 
 sys.exit(subprocess.call([sys.executable, str(ROOT / "tools" / "broll_check.py")]))

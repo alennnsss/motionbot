@@ -87,7 +87,7 @@ def apply_word_fixes(lines: list[list], replacements: list):
 
 
 def write_ass(path, lines: list[list], opt, W: int, H: int, keywords: dict | None = None,
-              hook_text: str = "", hook_dur: float = 2.5) -> None:
+              hook_text: str = "", hook_dur: float = 2.5, cards: list | None = None) -> None:
     """keywords: {(номер строки, номер слова): True} — слова, которые красим акцентным цветом."""
     k = H / 288
     size = SUB_SIZES.get(opt.sub_size, 14) * k
@@ -126,6 +126,7 @@ ScaledBorderAndShadow: yes
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Default,{font},{size:.0f},{primary},{accent},{outline_col},&H80000000,-1,0,0,0,100,100,0,0,{border},{align},{int(18 * k)},{int(18 * k)},{margin_v},1
 Style: Box,{font},{size:.0f},{box_text},{box_text},{accent},&H00000000,-1,0,0,0,100,100,0,0,3,{4 * k:.0f},0,{align},{int(18 * k)},{int(18 * k)},{margin_v},1
+Style: Card,{font},{size * 0.95:.0f},{box_text},{box_text},{accent},&H00000000,-1,0,0,0,100,100,0,0,3,{5 * k:.0f},0,8,{int(25 * k)},{int(25 * k)},{int(H * 0.1)},1
 Style: Hook,{font},{size * 1.1:.0f},&H00FFFFFF,&H00FFFFFF,{accent.replace("&H00", "&H10")},&H00000000,-1,0,0,0,100,100,0,0,3,{6 * k:.0f},0,8,{int(25 * k)},{int(25 * k)},{int(18 * k)},1
 
 [Events]
@@ -197,6 +198,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     if hook_text:
         hook = _clean(hook_text.upper())
         events.append((0, hook_dur, "Hook", "{\\fad(100,200)\\fscx60\\fscy60\\t(0,150,\\fscx100\\fscy100)}" + hook, 2))
+
+    for t0, t1, text in cards or []:  # инфо-карточка: короткий текст на плашке цвета акцента вверху кадра
+        events.append((t0, t1, "Card", "{\\fad(120,150)\\fscx80\\fscy80\\t(0,150,\\fscx100\\fscy100)}" + _clean(text), 2))
 
     with open(path, "w", encoding="utf-8") as f:
         f.write(head)

@@ -87,6 +87,7 @@ class EditOptions:
     hook: bool = False  # заголовок на первые 2.5 сек
     hook_text: str = ""  # пусто = придумает ИИ или возьмём первую фразу
     audio_clean: bool = False  # шумоподавление и выравнивание громкости
+    ai_plan: bool = False  # ИИ сам ставит перебивки и инфо-карточки по смыслу речи
     cta: bool = False  # завершающий слайд
     cta_text: str = "Пиши «МОНТАЖ» в комментариях — отправим подарок"
     cta_bg: str = "black"
@@ -476,6 +477,35 @@ def zoom_expr(lines: list[list], length: float) -> str | None:
     return f"(1+0.1*({'+'.join(parts)}))" if parts else None
 
 
+def ai_plan(workdir: Path, opt: EditOptions, words, start: float, end: float, use_ai: bool, on_step, notes: list):
+    """План ИИ → перебивки [(файл, раскладка, начало, конец)] и карточки [(начало, конец, текст)], время от начала куска."""
+    if not opt.ai_plan:
+        return [], []
+    if not words:
+        notes.append("🎬 Монтаж по плану ИИ нужен звук с речью — его нет")
+        return [], []
+    if not use_ai:
+        notes.append("🤖 Монтаж по плану делает ИИ (Ollama), он не запущен")
+        return [], []
+    sents = [s for s in ai.sentences(words) if start <= s["start"] < end]
+    on_step("🤖 ИИ планирует монтаж...")
+    plan = ai_cached(workdir, "plan", json.dumps(sents, ensure_ascii=False), lambda: ai.edit_plan(sents), {})
+    by_id, length = {s["i"]: s for s in sents}, end - start
+    media = []
+    for i, layout, query in plan.get("broll", []):
+        s = by_id[i]
+        key = int(hashlib.md5(query.encode()).hexdigest()[:7], 16)  # одно и то же фото при правках, без повторной загрузки
+        cached = workdir / "plan" / f"web_{key}_0.jpg"
+        found = [cached] if cached.exists() else photo_search.search_photos(query, 1, workdir / "plan", key)
+        if found:
+            a = max(s["start"] - start, 0)
+            media.append((found[0], layout, a, min(a + 3.0, length)))
+    cards = [(max(by_id[i]["start"] - start, 0), min(max(by_id[i]["end"], by_id[i]["start"] + 2.0) - start, length), text)
+             for i, text in plan.get("cards", [])]
+    notes.append(f"🎬 План ИИ: перебивок {len(media)}, карточек {len(cards)}")
+    return media, cards
+
+
 def broll_fit(path: Path, w: int, h: int, tag: str) -> str:
     """Перебивка в прямоугольник w×h. Близкие пропорции — заполняем с обрезкой краёв;
     сильно другие (горизонтальное фото в вертикальный кадр) — целиком поверх размытой копии, чтобы не отрезать половину."""
@@ -550,7 +580,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
 
     words = None
     need_words = audio and (opt.subtitles or opt.remove_fillers or opt.smart_cut or opt.sub_keywords
-                            or (opt.hook and not opt.hook_text) or opt.term_images)
+                            or (opt.hook and not opt.hook_text) or opt.term_images or opt.ai_plan)
     if need_words:
         words = _cached_words(base, workdir, opt, on_step)
     if opt.remove_fillers and words:
@@ -621,11 +651,12 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
                 hook_text = " ".join(clean_text(text, opt.replacements).split()[:6])
         if hook_text:
             notes.append(f"🪝 Заголовок: {hook_text}")
-    use_ass = bool(lines or hook_text)
+    plan_media, cards = ai_plan(workdir, opt, words, start, end, use_ai, on_step, notes)
+    use_ass = bool(lines or hook_text or cards)
     if use_ass:
         if not has_subtitles_filter():
             raise RuntimeError("В ffmpeg нет фильтра subtitles (нужен libass). На macOS: brew install ffmpeg-full")
-        subs.write_ass(workdir / "subs.ass", lines, opt, W, H, keywords, hook_text)
+        subs.write_ass(workdir / "subs.ass", lines, opt, W, H, keywords, hook_text, cards=cards)
 
     # --- фото ---
     if opt.photos and opt.photo_source == "auto" and not opt.photo_files:
@@ -697,6 +728,8 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     if opt.term_images:
         overlays = term_overlays(words or [], workdir, opt, W, H, start, length, overlays, on_step, notes, use_ai)
     overlay_inputs = [(add_image(card), a, b) for card, a, b in overlays]
+    busy = [(a, b) for _, a, b in overlays] + [(a, b) for _, _, a, b in media]
+    media += [m for m in plan_media if not any(a < m[3] and m[2] < b for a, b in busy)]  # перебивки ИИ — без наложений
     media_inputs = [add_image(m[0]) for m in media]
     emoji_inputs = [add_image(e[0]) for e in emoji_events]
     music_idx = None
