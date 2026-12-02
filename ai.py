@@ -39,10 +39,12 @@ def available() -> bool:
     return ok
 
 
-def ask_json(system: str, user: str, timeout: int = 120) -> dict:
+def ask_json(system: str, user: str, timeout: int = 120, examples: list | None = None) -> dict:
+    """examples: [(вопрос, ответ)] — образцы, как отвечать (few-shot), идут перед настоящим вопросом."""
+    shots = [{"role": r, "content": c} for q, a in examples or [] for r, c in (("user", q), ("assistant", a))]
     body = json.dumps({
         "model": OLLAMA_MODEL,
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "messages": [{"role": "system", "content": system}, *shots, {"role": "user", "content": user}],
         "format": "json",
         "stream": False,
         "options": {"temperature": 0.2},
@@ -211,7 +213,7 @@ PLAN_SYSTEM = (
     "- layout \"full\" — на весь экран, когда фраза описывает то, что можно показать; \"top\" — сверху, "
     "когда человек объясняет, а картинка поясняет;\n"
     "- query — 2-5 слов на английском для фотостока: конкретный предмет из фразы, а не абстракция;\n"
-    "- карточка — только для числа, даты, цены, термина или перевода, до 5 слов, редко (1-3 на ролик);\n"
+    "- карточка — только для числа, даты, цены, термина или перевода, до 5 слов, на языке ролика, редко (1-3 на ролик);\n"
     "- не выдумывай фактов, которых нет во фразе.\n"
     "Ответь JSON: {\"broll\": [{\"phrase\": номер, \"layout\": \"full\"|\"top\", \"query\": \"...\"}], "
     "\"cards\": [{\"phrase\": номер, \"text\": \"...\"}]}."
@@ -223,8 +225,18 @@ def edit_plan(sents: list[dict]) -> dict:
     if not sents:
         return {"broll": [], "cards": []}
     short = [{"i": s["i"], "t": f'{s["start"]:.0f}-{s["end"]:.0f}', "text": s["text"]} for s in sents]
-    data = ask_json(PLAN_SYSTEM, json.dumps(short, ensure_ascii=False)[:7000])
+    data = ask_json(PLAN_SYSTEM, json.dumps(short, ensure_ascii=False)[:7000], examples=plan_examples())
     return clean_plan(data, sents)
+
+
+def plan_examples() -> list[tuple[str, str]]:
+    """Образцы монтажа из plan_examples.json (размечены по роликам, которые клиент прислал как эталон)."""
+    from config import BASE_DIR
+    path = BASE_DIR / "plan_examples.json"
+    if not path.exists():
+        return []
+    return [(json.dumps(ex["phrases"], ensure_ascii=False), json.dumps(ex["plan"], ensure_ascii=False))
+            for ex in json.loads(path.read_text(encoding="utf-8"))]
 
 
 def clean_plan(data: dict, sents: list[dict]) -> dict:

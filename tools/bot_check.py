@@ -1,6 +1,7 @@
 """Быстрая проверка исправности бота без Telegram: импорт, меню, правки текстом, проверка ответов ИИ.
 Потом рендер перебивок (tools/broll_check.py). Запуск: venv/bin/python tools/bot_check.py"""
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -44,6 +45,16 @@ plan = ai.clean_plan({"broll": [{"phrase": 0, "layout": "full", "query": "house"
 assert plan["broll"] == [[0, "full", "house"], [3, "top", "plan"]], plan  # 17.5 сек → не больше 2
 assert plan["cards"] == [[1, "1947"]], plan
 assert ai.clean_plan("not a dict", sents) == {"broll": [], "cards": []}
-print("ok: импорт, меню, правки, проверка ответов ИИ")
+# образцы для ИИ сами проходят проверку без потерь — иначе ИИ учится на том, что мы потом выбросим
+examples = ai.plan_examples()
+assert len(examples) >= 2, "нет plan_examples.json"
+for q, a in examples:
+    phrases, plan = json.loads(q), json.loads(a)
+    ex_sents = [{"i": p["i"], "start": float(p["t"].split("-")[0]), "end": float(p["t"].split("-")[1]), "text": p["text"]}
+                for p in phrases]
+    got = ai.clean_plan(plan, ex_sents)
+    assert got["broll"] == [[b["phrase"], b["layout"], b["query"]] for b in plan["broll"]], got
+    assert got["cards"] == [[c["phrase"], c["text"]] for c in plan["cards"]], got
+print("ok: импорт, меню, правки, проверка ответов ИИ, образцы плана")
 
 sys.exit(subprocess.call([sys.executable, str(ROOT / "tools" / "broll_check.py")]))
