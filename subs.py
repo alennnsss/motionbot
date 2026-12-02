@@ -23,6 +23,9 @@ PRESETS = {
                                      sub_style="caps", sub_anim="karaoke", sub_words=3, sub_pos="center")),
     "hormozi": ("💥 Блогер", dict(sub_font="Exo 2", sub_color="white", sub_hl_color="green", sub_size="XL",
                                    sub_style="caps", sub_anim="pop", sub_words=1, sub_pos="center")),
+    # как у агентств: мелкий белый текст внизу, одно слово цветом бренда, без обводки-неона
+    "clean": ("🏠 Чистый", dict(sub_font="Montserrat", sub_color="white", sub_hl_color="#C8643C", sub_size="S",
+                                sub_style="outline", sub_anim="fade", sub_words=4, sub_pos="bottom")),
     "minimal": ("🤍 Минимал", dict(sub_font="Golos", sub_color="white", sub_hl_color="white", sub_size="M",
                                    sub_style="outline", sub_anim="fade", sub_words=7, sub_pos="bottom")),
     "neon": ("🌈 Неон", dict(sub_font="Rubik", sub_color="cyan", sub_hl_color="pink", sub_size="L",

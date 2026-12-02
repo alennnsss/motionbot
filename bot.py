@@ -131,7 +131,7 @@ def questions_for(option: str) -> list:
                  [("🤖 Придумай сам", ""), ("✍️ Напишу свой", "custom")])]
     if option == "cta":
         return [
-            ("cta_text", "🎬 Что написать на финальном слайде?",
+            ("cta_text", "🎬 Что написать на финальном слайде?\n\nЛоготип: пришли картинку с подписью «лого» — поставлю над текстом.",
              [(t, t) for t in CTA_TEXTS] + [("✍️ Свой текст", "custom")]),
             ("cta_bg", "🎨 Цвет фона слайда?",
              [("⚫ Чёрный", "black"), ("⚪ Белый", "white"), ("🟡 Жёлтый", "yellow"), ("🔵 Синий", "blue"),
@@ -199,7 +199,8 @@ def render(s: Session) -> tuple[str, InlineKeyboardMarkup]:
     """Что показать сейчас: текущий вопрос опроса или главное меню."""
     if s.awaiting_photos == "user":
         n = len(s.options.photo_files)
-        return (f"📤 Пришли фото (можно несколько сразу). Получено: {n}.\nКогда закончишь, нажми «Готово».",
+        return (f"📤 Пришли фото или короткие видео для перебивок (можно несколько сразу). Получено: {n}.\n"
+                "Подпись к файлу — слово, на котором его показать. Когда закончишь, нажми «Готово».",
                 InlineKeyboardMarkup(inline_keyboard=[[b(text="✅ Готово", callback_data="photos_done"),
                                                        b(text="← Отмена", callback_data="photos_cancel")]]))
     if s.awaiting_photos == "web":
@@ -390,6 +391,22 @@ async def on_video(message: Message):
             f"Файл {size_mb:.0f} МБ, а Telegram даёт ботам скачивать только до {MAX_DOWNLOAD_MB} МБ.\n"
             "Сожми видео (например, экспорт в 720p) и отправь снова."
         )
+        return
+
+    old = sessions.get(message.from_user.id)
+    if old and old.awaiting_photos == "user" and not old.busy:
+        # ждём файлы для перебивок — видео идёт в перебивки, а не новым роликом
+        folder = old.workdir / "photos"
+        folder.mkdir(exist_ok=True)
+        path = folder / f"{uuid.uuid4().hex[:8]}.mp4"
+        await bot.download(media.file_id, destination=path)
+        old.options.photo_files.append([str(path), (message.caption or "").strip()])
+        old.options.photos = True
+        try:
+            await message.react([ReactionTypeEmoji(emoji="👍")])
+        except Exception:
+            pass
+        await send_screen(old)
         return
 
     duration = float(getattr(media, "duration", 0) or 0)
@@ -919,7 +936,12 @@ async def on_photo(message: Message):
     await bot.download(file_id, destination=raw)
     await asyncio.to_thread(photos.to_jpg, raw, path)
     raw.unlink(missing_ok=True)
-    s.options.photo_files.append([str(path), (message.caption or "").strip()])
+    caption = (message.caption or "").strip()
+    if caption.lower() in ("лого", "логотип", "logo"):
+        s.options.logo_file = str(path)
+        await message.answer("✅ Логотип сохранил, он будет на финальном слайде. Включи «Финальный слайд», если он выключен.")
+        return
+    s.options.photo_files.append([str(path), caption])
     s.options.photos = True
     try:
         await message.react([ReactionTypeEmoji(emoji="👍")])

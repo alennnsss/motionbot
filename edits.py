@@ -90,11 +90,12 @@ def apply_edits(text: str, o: EditOptions) -> list[str]:
             o.term_images = not re.search(REMOVE, t)
             done.append("картинки к словам" if o.term_images else "без картинок к словам")
             continue
-        if re.search(r"(фото|картинк)", t) and re.search(r"(весь экран|полный экран|на экран)", t):
+        if re.search(r"(фото|картинк|перебивк)", t) and re.search(r"(весь экран|полный экран|на экран|во весь)", t):
             o.photo_style = "full"
             done.append("картинки на весь экран")
             continue
-        if re.search(r"(фото|картинк)", t) and re.search(r"(пол экран|полэкран|половин|верхн)", t):
+        if (re.search(r"(фото|картинк|перебивк)", t) and re.search(r"(пол экран|полэкран|половин|верхн)", t)
+                or re.search(r"(пополам|раздели\w* экран)", t)):
             o.photo_style = "top"
             done.append("картинки в верхней половине")
             continue
