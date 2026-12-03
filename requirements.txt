@@ -5,3 +5,4 @@ numpy
 yt-dlp
 mediapipe
 pillow
+anthropic>=2.16,<3

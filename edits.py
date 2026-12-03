@@ -202,8 +202,8 @@ def apply_edits(text: str, o: EditOptions) -> list[str]:
             o.sub_words = 3
             done.append("по 2–3 слова")
         elif re.search(r"(цел.. фраз|предложени)", t):
-            o.sub_words = 7
-            done.append("целыми фразами")
+            o.sub_words = 4  # больше 4 слов в строке не ставим: читается плохо
+            done.append("по 4 слова")
         if re.search(r"(казах|қазақ)", t):
             o.language = "kk"
             done.append("язык речи: казахский")

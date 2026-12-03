@@ -1,4 +1,4 @@
-"""Бесплатная локальная ИИ-модель через Ollama (ollama.com). Работает на компьютере, без интернета и оплаты.
+"""ИИ бота: Claude API, если в .env есть ANTHROPIC_API_KEY, иначе бесплатная локальная модель Ollama (ollama.com).
 
 Что делает:
 - понимает правки любыми словами («сделай повеселее», «подпись жирнее и пожелтее»);
@@ -16,14 +16,17 @@ import urllib.request
 
 import styles
 import subs
-from config import OLLAMA_MODEL, OLLAMA_URL, OLLAMA_VISION_MODEL
+from config import ANTHROPIC_API_KEY, CLAUDE_MODEL, OLLAMA_MODEL, OLLAMA_URL, OLLAMA_VISION_MODEL
 
 log = logging.getLogger("motionbot.ai")
 _checked = {}  # модель → (когда проверяли, есть ли)
+_claude = None
 
 
 def available(model: str = OLLAMA_MODEL) -> bool:
-    """Запущена ли Ollama и скачана ли модель. Проверяем не чаще раза в минуту."""
+    """Есть ли ИИ: ключ Claude или запущенная Ollama со скачанной моделью. Ollama проверяем не чаще раза в минуту."""
+    if ANTHROPIC_API_KEY:
+        return True  # Claude умеет всё, включая картинки
     if not model:
         return False
     when, ok = _checked.get(model, (0.0, False))
@@ -46,7 +49,9 @@ def ask_json(system: str, user: str, timeout: int = 120, examples: list | None =
              model: str = OLLAMA_MODEL, images: list | None = None) -> dict:
     """examples: [(вопрос, ответ)] — образцы, как отвечать (few-shot), идут перед настоящим вопросом.
     images: картинки (base64) к вопросу — для модели, которая видит."""
-    shots = [{"role": r, "content": c} for q, a in examples or [] for r, c in (("user", q), ("assistant", a))]
+    if ANTHROPIC_API_KEY:
+        return _ask_claude(system, user, timeout, examples, images)
+    shots =[{"role": r, "content": c} for q, a in examples or [] for r, c in (("user", q), ("assistant", a))]
     question = {"role": "user", "content": user, **({"images": images} if images else {})}
     body = json.dumps({
         "model": model,
@@ -61,6 +66,33 @@ def ask_json(system: str, user: str, timeout: int = 120, examples: list | None =
         content = json.loads(r.read())["message"]["content"]
     log.info("ИИ ответил: %s", content[:500])
     return json.loads(content)
+
+
+def _media_type(b64: str) -> str:
+    return {"iVBOR": "image/png", "UklGR": "image/webp", "R0lGO": "image/gif"}.get(b64[:5], "image/jpeg")
+
+
+def _ask_claude(system: str, user: str, timeout: int, examples: list | None, images: list | None) -> dict:
+    import anthropic
+    global _claude
+    if _claude is None:
+        _claude = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+    shots = [{"role": r, "content": c} for q, a in examples or [] for r, c in (("user", q), ("assistant", a))]
+    content = [{"type": "image", "source": {"type": "base64", "media_type": _media_type(i), "data": i}}
+               for i in images or []] + [{"type": "text", "text": user}]
+    resp = _claude.with_options(timeout=max(timeout, 60)).beta.messages.create(
+        model=CLAUDE_MODEL,
+        max_tokens=16000,
+        system=system + "\nОтвечай только JSON-объектом, без пояснений и без ```.",
+        messages=[*shots, {"role": "user", "content": content}],
+        betas=["server-side-fallback-2026-07-01"],
+        fallbacks="default",  # если модель откажет по правилам безопасности, ответит запасная
+    )
+    if resp.stop_reason == "refusal":
+        raise RuntimeError(f"Claude отказался отвечать: {resp.stop_details}")
+    text = "".join(b.text for b in resp.content if b.type == "text")
+    log.info("Claude ответил: %s", text[:500])
+    return json.loads(text[text.find("{"):text.rfind("}") + 1])
 
 
 # ---------- 1. Правки свободным текстом ----------
@@ -82,7 +114,7 @@ FIELDS = {
     "sub_size": '"S" | "M" | "L" | "XL"',
     "sub_pos": '"bottom" | "center" | "top"',
     "sub_style": '"outline" (обводка) | "box" (тёмная плашка) | "caps" (капсом)',
-    "sub_words": "int — слов на экране за раз: 1, 3 или 7",
+    "sub_words": "int — слов на экране за раз: 1-4",
     "music_volume": '"low" | "mid" | "high"',
     "color_preset": '"bright" | "warm" | "cold" | "cinema" | "bw"',
     "photo_mode": '"overlay" (поверх) | "background" (фоном за человеком)',
@@ -94,6 +126,7 @@ FIELDS = {
     "term_images": "bool — сам показывать картинку/логотип, когда в речи звучит название (C++, Python, город)",
     "sub_hl_color": "цвет подсветки слов, как sub_color",
     "sub_keywords": "bool — выделять важные слова цветом и ставить эмодзи",
+    "sub_emotions": "bool — анимировать эмоциональные слова (радость прыгает, злость дрожит, любовь бьётся)",
     "remove_fillers": "bool — вырезать слова-паразиты (э-э, ну, короче)",
     "autozoom": "bool — лёгкий наезд камеры на фразах",
     "audio_clean": "bool — убрать шум и выровнять громкость голоса",
@@ -149,6 +182,11 @@ def parse_edits(text: str, options) -> tuple[list[str], list[str]]:
     """Применяет правку через ИИ. Возвращает (что сделано, запросы для поиска фото)."""
     current = {k: getattr(options, k) for k in FIELDS}
     data = ask_json(EDIT_SYSTEM, f"Текущие настройки: {json.dumps(current, ensure_ascii=False)}\nПравка: {text}")
+    return _apply(data, options)
+
+
+def _apply(data: dict, options) -> tuple[list[str], list[str]]:
+    """Ответ ИИ (changes, replacements, photo_queries) → настройки. Возвращает (что сделано, запросы фото)."""
     done = []
     for field, value in (data.get("changes") or {}).items():
         if field not in FIELDS:
@@ -167,6 +205,46 @@ def parse_edits(text: str, options) -> tuple[list[str], list[str]]:
     if done and isinstance(summary, str) and summary.strip():
         done = [summary.strip()]
     return done, queries
+
+
+# ---------- 1б. Промпт клиента + опрос ----------
+
+PROMPT_SYSTEM = (
+    "Ты монтажёр коротких роликов в Telegram-боте. Клиент прислал видео и своими словами описал, каким хочет "
+    "ролик. Поставь настройки, которые прямо следуют из описания, а о важном, что неясно, спроси опросом с "
+    "кнопками. Доступные настройки:\n"
+    + "\n".join(f"- {k}: {v}" for k, v in FIELDS.items())
+    + "\n\nОтветь JSON: {\"changes\": {настройка: значение}, \"photo_queries\": [\"что искать на английском\"], "
+    "\"questions\": [{\"field\": настройка, \"question\": \"вопрос клиенту\", "
+    "\"options\": [{\"label\": \"текст кнопки с эмодзи\", \"value\": значение настройки}]}], "
+    "\"summary\": \"коротко по-русски, как понял задачу\"}. Правила: 0-4 вопроса, только о том, что сильно "
+    "влияет на ролик и не ясно из описания; в каждом 2-5 вариантов; не спрашивай то, что уже поставил в changes; "
+    "вопросы и кнопки на языке клиента. Текст заголовка (hook_text) и финального слайда (cta_text) можешь "
+    "придумать сам по описанию."
+)
+
+
+def prompt_plan(text: str, options) -> tuple[list[str], list[str], list]:
+    """Промпт клиента → (что поставил, запросы фото, вопросы опроса в формате bot.questions_for)."""
+    current = {k: getattr(options, k) for k in FIELDS}
+    data = ask_json(PROMPT_SYSTEM, f"Текущие настройки: {json.dumps(current, ensure_ascii=False)}\nОписание: {text}")
+    done, queries = _apply(data, options)
+    quiz = []
+    for q in data.get("questions") or []:
+        if not (isinstance(q, dict) and q.get("field") in FIELDS and isinstance(q.get("question"), str)):
+            continue
+        answers = []
+        for opt in q.get("options") or []:
+            if isinstance(opt, dict) and isinstance(opt.get("label"), str) and opt["label"].strip():
+                value = _valid(q["field"], opt.get("value"), getattr(options, q["field"]))
+                if value is not None:
+                    answers.append((opt["label"].strip()[:60], value))
+        if len(answers) >= 2:
+            quiz.append((q["field"], q["question"].strip()[:300], answers[:5]))
+    summary = data.get("summary")
+    if isinstance(summary, str) and summary.strip():
+        done = [summary.strip()]
+    return done, queries, quiz[:4]
 
 
 # ---------- 2. Лучший кусок для короткого ролика ----------
@@ -310,14 +388,19 @@ def emoji_list() -> list[str]:
     return [line.split()[0] for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-def keywords(lines: list[str]) -> list[tuple[int, str, str]]:
-    """Самые важные слова в строках субтитров и эмодзи к ним. Возвращает [(номер строки, слово, эмодзи)]."""
+def keywords(lines: list[str]) -> list[tuple[int, str, str, str]]:
+    """Важные и эмоциональные слова в строках субтитров. Возвращает [(номер строки, слово, эмодзи, эмоция)],
+    эмоция — ключ subs.EMOTIONS или "" для обычного ключевого слова."""
     allowed = emoji_list()
     numbered = "\n".join(f"{i}: {t}" for i, t in enumerate(lines))
     data = ask_json(
         "Ты делаешь субтитры для Reels. В каждой второй-третьей строке выбери ОДНО самое важное слово (как написано "
         f"в строке) и подходящий эмодзи строго из списка: {' '.join(allowed)}. Не выбирай служебные слова. "
-        "Ответь JSON: {\"items\": [{\"line\": номер, \"word\": \"слово\", \"emoji\": \"эмодзи\"}]}.",
+        "Отдельно отметь слова, которые несут сильную эмоцию, и укажи её: joy (радость, восторг, «круто», «ура»), "
+        "surprise (удивление, шок, «вау», «представьте»), anger (злость, возмущение, «бесит»), "
+        "sad (грусть, сожаление, потеря), love (любовь, нежность, «обожаю»). Эмоциональных слов немного — "
+        "только где эмоция правда есть, обычно 1 на 5-8 строк. У обычного ключевого слова emotion = \"\". "
+        "Ответь JSON: {\"items\": [{\"line\": номер, \"word\": \"слово\", \"emoji\": \"эмодзи\", \"emotion\": \"...\"}]}.",
         numbered[:6000],
     )
     result = []
@@ -326,8 +409,9 @@ def keywords(lines: list[str]) -> list[tuple[int, str, str]]:
             line, word, emoji = int(it["line"]), str(it["word"]).strip(), str(it.get("emoji", "")).strip()
         except (KeyError, TypeError, ValueError):
             continue
+        emotion = it.get("emotion") if it.get("emotion") in subs.EMOTIONS else ""
         if 0 <= line < len(lines) and word:
-            result.append((line, word, emoji if emoji in allowed else ""))
+            result.append((line, word, emoji if emoji in allowed else "", emotion))
     return result
 
 

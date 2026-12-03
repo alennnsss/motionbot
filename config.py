@@ -44,6 +44,10 @@ OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
 # Модель, которая видит картинки: проверяет, что найденное фото правда про то, что искали (пусто = не проверять)
 OLLAMA_VISION_MODEL = os.getenv("OLLAMA_VISION_MODEL", "qwen3.5:9b").strip()
 
+# Claude API (console.anthropic.com). Если ключ есть — весь ИИ работает через Claude, иначе через Ollama.
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
+CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-opus-5-5").strip()
+
 # Админ-панель: http://localhost:8080 (пусто = выключена)
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "").strip()
 ADMIN_HOST = os.getenv("ADMIN_HOST", "127.0.0.1")  # 127.0.0.1 = открывается только на этом компьютере

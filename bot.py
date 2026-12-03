@@ -108,7 +108,7 @@ def subtitle_details() -> list:
          [("🟡 Жёлтый", "yellow"), ("🟢 Зелёный", "green"), ("🟠 Оранжевый", "orange"), ("🩷 Розовый", "pink"),
           ("🔵 Голубой", "cyan"), ("🔴 Красный", "red")]),
         ("sub_words", "📝 Сколько слов показывать за раз?",
-         [("1 слово (динамично)", 1), ("2–3 слова", 3), ("Целая фраза", 7)]),
+         [("1 слово (динамично)", 1), ("2–3 слова", 3), ("До 4 слов (спокойно)", 4)]),
     ]
 
 def questions_for(option: str) -> list:
@@ -191,8 +191,9 @@ def main_menu(o: editor.EditOptions) -> InlineKeyboardMarkup:
 
 
 CYCLES = {"aspect": editor.ASPECTS, "max_len": editor.LENGTHS}
-MENU_TEXT = ("Отметь, что сделать с видео (✅ = включено), и нажми «Начать монтаж».\n"
-             "При включении опции я задам пару вопросов.\n\n"
+MENU_TEXT = ("✍️ Опиши своими словами, каким хочешь ролик, например: «реклама кофейни, динамично, субтитры "
+             "по одному слову, в конце призыв прийти» — я настрою и задам пару вопросов.\n\n"
+             "Или отметь вручную, что сделать с видео (✅ = включено), и нажми «Начать монтаж».\n\n"
              "🔗 Есть сайт? Пришли ссылку — возьму с него название, преимущества, контакты и фото для ролика.")
 
 
@@ -824,15 +825,19 @@ async def on_text(message: Message):
         return
 
     old_replacements = len(s.options.replacements)
-    done, photo_queries = [], []
+    done, photo_queries, quiz = [], [], []
     if ai.available():
-        status = await message.answer("🤖 Думаю над правкой...")
+        status = await message.answer("🤖 Думаю над правкой..." if s.has_result else "🤖 Читаю задачу...")
         try:
-            done, photo_queries = await asyncio.to_thread(ai.parse_edits, message.text, s.options)
+            if s.has_result:
+                done, photo_queries = await asyncio.to_thread(ai.parse_edits, message.text, s.options)
+            else:  # до монтажа текст — это промпт: ИИ ставит настройки и уточняет опросом
+                done, photo_queries, quiz = await asyncio.to_thread(ai.prompt_plan, message.text, s.options)
+                s.quiz = quiz + s.quiz
         except Exception as e:
-            log.warning("ИИ не разобрал правку: %s", e)
+            log.warning("ИИ не разобрал текст: %s", e)
         await status.delete()
-    if not done and not photo_queries:
+    if not done and not photo_queries and not quiz:
         done = edits.apply_edits(message.text, s.options)  # запасной вариант: правила
     for old, new in s.options.replacements[old_replacements:]:
         db.add_words(s.user_id, [new])  # «замени Маша на Магжан» — запоминаем Магжан для распознавания
@@ -840,12 +845,12 @@ async def on_text(message: Message):
     if photo_queries:
         await search_and_add_photos(message, s, ", ".join(photo_queries))
         return
-    if not done:
+    if not done and not quiz:
         await message.answer("Не понял правку 🤔\n\n" + edits.HELP)
         return
     if not s.has_result:
-        # правки до первого монтажа — просто обновляем настройки
-        await send_screen(s, prefix="Учёл: " + ", ".join(done) + ".\n\n")
+        # промпт или правки до первого монтажа — обновляем настройки и задаём вопросы опроса
+        await send_screen(s, prefix=("Понял: " + ", ".join(done) + "\n\n") if done else "")
         return
     await message.answer("Понял: " + ", ".join(done) + ". Перемонтирую...")
     await start_job(s)

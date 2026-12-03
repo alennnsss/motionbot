@@ -63,6 +63,7 @@ class EditOptions:
     sub_anim: str = "pop"  # pop / karaoke / typewriter / fade / none
     sub_hl_color: str = "yellow"  # цвет подсветки текущего и ключевых слов
     sub_keywords: bool = False  # ИИ выделяет ключевые слова цветом и ставит эмодзи
+    sub_emotions: bool = True  # ИИ находит эмоциональные слова, они анимируются по эмоции (subs.EMOTIONS)
     replacements: list = field(default_factory=list)  # [(было, стало)] — исправления слов в субтитрах
     # музыка
     music_track: str = "random"  # имя файла из music/, "random" или "custom"
@@ -269,12 +270,6 @@ def overlay_slots(keywords: list[str], length: float, start: float, words: list 
         a = max(0.0, min(a, length - show))
         slots.append((a, a + show))
     return slots
-
-
-def background_slots(n: int, length: float) -> list[tuple[float, float]]:
-    """Фоновые фото сменяют друг друга равными кусками."""
-    step = length / n
-    return [(i * step, (i + 1) * step if i < n - 1 else 1e9) for i in range(n)]
 
 
 def _cached_cut(src: Path, workdir: Path, duration: float, notes: list) -> Path:
@@ -635,22 +630,31 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
                 notes.append("Субтитры не добавлены: не удалось распознать речь. Попробуй выбрать язык.")
             else:
                 notes.append(f"💬 Субтитры, строк: {len(lines)}")
-    if lines and opt.sub_keywords:
+    if lines and (opt.sub_keywords or opt.sub_emotions):
         if not use_ai:
-            notes.append("🤖 Ключевые слова и эмодзи делает ИИ (Ollama), он не запущен")
+            if opt.sub_keywords:
+                notes.append("🤖 Ключевые слова и эмодзи делает ИИ, он не подключён")
         else:
-            on_step("🤖 Выделяю ключевые слова...")
+            on_step("🤖 Выделяю ключевые и эмоциональные слова...")
             texts = [" ".join(w[2] for w in ln) for ln in lines]
-            items = ai_cached(workdir, "kw", json.dumps(texts, ensure_ascii=False), lambda: ai.keywords(texts), [])
+            # kw2: в ответе появилась эмоция, старый кэш "kw" без неё не годится
+            items = ai_cached(workdir, "kw2", json.dumps(texts, ensure_ascii=False), lambda: ai.keywords(texts), [])
             emoji_files = dict(l.split() for l in (BASE_DIR / "emoji" / "list.txt").read_text(encoding="utf-8").splitlines() if l.strip())
-            for li, word, emoji in items:
+            n_emo = 0
+            for li, word, emoji, emotion in items:
+                if not (opt.sub_emotions and emotion) and not opt.sub_keywords:
+                    continue  # ключевые слова выключены — берём только эмоции
                 for wi, w in enumerate(lines[li]):
                     if word.lower().strip(".,!?") in w[2].lower():
-                        keywords[(li, wi)] = True
-                        if emoji in emoji_files:
+                        keywords[(li, wi)] = emotion if opt.sub_emotions and emotion else True
+                        n_emo += keywords[(li, wi)] is not True
+                        if opt.sub_keywords and emoji in emoji_files:
                             emoji_events.append((BASE_DIR / "emoji" / f"{emoji_files[emoji]}.png", w[0], lines[li][-1][1]))
                         break
-            notes.append(f"✨ Ключевые слова: {len(keywords)}, эмодзи: {len(emoji_events)}")
+            if opt.sub_keywords:
+                notes.append(f"✨ Ключевые слова: {len(keywords) - n_emo}, эмодзи: {len(emoji_events)}")
+            if n_emo:
+                notes.append(f"🎭 Эмоциональных слов с анимацией: {n_emo}")
     hook_text = ""
     if opt.hook:
         hook_text = opt.hook_text
@@ -682,14 +686,17 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     video_src = base
     if photos and opt.photo_mode == "background":
         on_step("🖼 Меняю фон за человеком...")
+        still_keys = [k for p, k in zip(photos, photo_keys) if p.suffix.lower() not in VIDEO_EXT]
         stills = [p for p in photos if p.suffix.lower() not in VIDEO_EXT]  # фон за человеком — только картинки
         if len(stills) < len(photos):
             notes.append("🎞 Видео-перебивки фоном не ставятся, взял только фото")
         if not stills:
             raise RuntimeError("Фоном за человеком можно ставить только фото, а прислали видео")
         photos = stills
-        slots = background_slots(len(photos), length)
-        key = hashlib.md5(json.dumps([str(base), opt.aspect, [str(p) for p in photos], start, length]).encode()).hexdigest()[:8]
+        # фон меняется на 4 сек, когда о фото говорят, потом снова обычный — а не на всё видео
+        bg_slots = overlay_slots(still_keys, length, start, words, show=4.0)
+        key = hashlib.md5(json.dumps([str(base), opt.aspect, [str(p) for p in photos], start, length,
+                                      bg_slots]).encode()).hexdigest()[:8]
         video_src = workdir / f"bg_{key}.mp4"
         if not video_src.exists():
             try:
@@ -697,7 +704,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
                 import mediapipe  # noqa: F401
             except ImportError:
                 raise RuntimeError("Для фото фоном нужна библиотека mediapipe: pip install mediapipe")
-            bgswap.replace_background(base, video_src, (W, H), fit, photos, slots, start, length, on_step)
+            bgswap.replace_background(base, video_src, (W, H), fit, photos, bg_slots, start, length, on_step)
         notes.append(f"🖼 Фон заменён на фото: {len(photos)} шт.")
     elif photos:
         label = {"full": "Фото на весь экран", "top": "Фото сверху"}.get(opt.photo_style, "Фото поверх видео")
@@ -718,10 +725,10 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     # -ss/-t перед -i: ffmpeg берёт только нужный кусок, и время в нём начинается с 0 (как в субтитрах)
     cut = ["-ss", f"{start:.3f}", "-t", f"{length:.3f}"]
     inputs = [*cut, "-i", str(base.resolve())]
-    n_inputs, vid, aud = 1, 0, 0
+    n_inputs, vid, aud, bg = 1, 0, 0, 0
     if video_src != base:
         inputs += ["-i", str(video_src.resolve())]  # уже вырезан нужный кусок
-        vid, n_inputs = 1, 2
+        bg, n_inputs = 1, 2
 
     def add_image(path: Path) -> int:
         nonlocal n_inputs, inputs
@@ -751,9 +758,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         n_inputs += 1
 
     # --- видео ---
-    if vid:  # фон уже заменён, кадр готового размера
-        vf = f"[{vid}:v]null"
-    elif opt.aspect in SIZES:
+    if opt.aspect in SIZES:
         # видео по центру, сверху и снизу — размытая копия (вместо чёрных полос)
         vf = (f"[{vid}:v]split[a][b];"
               f"[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=20:5[bg];"
@@ -761,6 +766,9 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
               f"[bg][fg]overlay=(W-w)/2:(H-h)/2")
     else:
         vf = f"[{vid}:v]scale={W}:{H}"
+    if bg:  # видео с заменённым фоном (кадр готового размера) — только на время слотов
+        on = "+".join(f"between(t,{a:.2f},{b:.2f})" for a, b in bg_slots)
+        vf += f"[pre];[pre][{bg}:v]overlay=0:0:enable='{on}'"
     if opt.color:
         vf += "," + COLOR_PRESETS.get(opt.color_preset, COLOR_PRESETS["bright"])
     if opt.autozoom:
