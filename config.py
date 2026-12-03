@@ -59,6 +59,7 @@ MODELS_DIR = BASE_DIR / "models"
 FONTS_DIR = BASE_DIR / "fonts"
 PREVIEWS_DIR = BASE_DIR / "previews"
 MUSIC_DIR = BASE_DIR / "music"
+SFX_DIR = BASE_DIR / "sfx"  # звуковые эффекты: whoosh/ и pop/ (tools/get_sfx.py)
 DB_PATH = BASE_DIR / "motionbot.db"
 
 # Лимиты Telegram Bot API

@@ -144,10 +144,17 @@ def questions_for(option: str) -> list:
              tracks + [("🎲 Случайную", "random"), ("🔗 Свою: ссылка или файл", "custom")]),
             ("music_volume", "🔊 Насколько громко?", [("Тихо", "low"), ("Средне", "mid"), ("Громко", "high")]),
         ]
+    if option == "sfx":
+        sounds = [(f"💨 {i}. {p.stem.split(' ', 1)[-1]}", p.name) for i, p in enumerate(editor.sfx_tracks(), 1)]
+        return [
+            ("sfx_track", "💨 Какой вжух ставить, когда появляется фото?", sounds + [("🎲 Случайный", "random")]),
+            ("sfx_volume", "🔊 Насколько громко?", [("Тихо", "low"), ("Средне", "mid"), ("Громко", "high")]),
+        ]
     if option == "photos":
         return [
             ("photo_mode", "🖼 Как показывать фото?",
-             [("Поверх видео (всплывают)", "overlay"), ("Фоном за человеком", "background")]),
+             [("Поверх видео (всплывают)", "overlay"), ("За человеком (на пару секунд)", "background"),
+              ("🔀 Вперемешку: за человеком, на весь экран, карточкой, сверху", "mix")]),
             PHOTO_STYLE_Q,
             ("photo_source", "📥 Откуда взять фото?",
              [("📤 Пришлю сам", "user"), ("🔎 Найду по твоим словам", "web"), ("🤖 Подберу по смыслу речи (ИИ)", "auto")]),
@@ -185,6 +192,7 @@ def main_menu(o: editor.EditOptions) -> InlineKeyboardMarkup:
         [b(text=f"{onoff(o.cta)} Финальный слайд", callback_data="opt:cta"),
          b(text=f"{onoff(o.smart_cut)} 🤖 Лучший момент", callback_data="opt:smart_cut")],
         [b(text=f"{onoff(o.term_images)} 🧠 Картинки к словам (C++, Python, Алматы…)", callback_data="opt:term_images")],
+        [b(text=f"{onoff(o.sfx)} 💨 Звуковые эффекты (вжухи)", callback_data="opt:sfx")],
         [b(text="▶️ Начать монтаж", callback_data="go"),
          b(text="✖️ Отмена", callback_data="cancel")],
     ])
@@ -225,6 +233,8 @@ def render(s: Session) -> tuple[str, InlineKeyboardMarkup]:
         rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
         if s.quiz[0][0] == "music_track":
             rows.insert(0, [b(text="🎧 Сначала послушать треки", callback_data="listen_music")])
+        if s.quiz[0][0] == "sfx_track":
+            rows.insert(0, [b(text="🎧 Сначала послушать звуки", callback_data="listen_sfx")])
         rows.append([b(text="Пропустить ➡️", callback_data="ans:skip")])
         return question, InlineKeyboardMarkup(inline_keyboard=rows)
     return MENU_TEXT, main_menu(s.options)
@@ -597,6 +607,35 @@ async def on_pick_track(call: CallbackQuery):
         await start_job(s)
         return
     await send_screen(s, prefix=f"🎵 Выбрана музыка: {tracks[i].stem}\n\n")
+
+
+@dp.callback_query(F.data == "listen_sfx")
+async def on_listen_sfx(call: CallbackQuery):
+    s = get_session(call)
+    if not s:
+        await call.answer()
+        return
+    await call.answer("Присылаю звуки...")
+    for i, path in enumerate(editor.sfx_tracks()):  # файлы по секунде — шлём как есть
+        kb = InlineKeyboardMarkup(inline_keyboard=[[b(text=f"✅ Выбрать «{path.stem.split(' ', 1)[-1]}»",
+                                                      callback_data=f"pick_sfx:{i}")]])
+        await bot.send_audio(s.chat_id, FSInputFile(path), title=path.stem, performer="MotionBot", reply_markup=kb)
+    await bot.send_message(s.chat_id, "Послушай и нажми «✅ Выбрать» под понравившимся звуком.")
+
+
+@dp.callback_query(F.data.startswith("pick_sfx:"))
+async def on_pick_sfx(call: CallbackQuery):
+    s = get_session(call)
+    sounds = editor.sfx_tracks()
+    i = int(call.data.split(":", 1)[1])
+    if not s or i >= len(sounds):
+        await call.answer("Сначала отправь видео", show_alert=True)
+        return
+    s.options.sfx, s.options.sfx_track = True, sounds[i].name
+    if s.quiz and s.quiz[0][0] == "sfx_track":
+        s.quiz.pop(0)
+    await call.answer("Выбрано ✅")
+    await send_screen(s, prefix=f"💨 Выбран звук: {sounds[i].stem}\n\n")
 
 
 @dp.callback_query(F.data == "music_back")

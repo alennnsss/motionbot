@@ -1,5 +1,6 @@
 """Монтаж видео: ffmpeg + faster-whisper. Все функции синхронные, бот вызывает их в отдельном потоке."""
 
+import functools
 import hashlib
 import json
 import logging
@@ -15,7 +16,7 @@ import photos as photo_search
 import styles
 import subs
 import terms
-from config import BASE_DIR, FFMPEG, FFPROBE, FONTS_DIR, MUSIC_DIR, WHISPER_MODEL
+from config import BASE_DIR, FFMPEG, FFPROBE, FONTS_DIR, MUSIC_DIR, SFX_DIR, WHISPER_MODEL
 
 log = logging.getLogger("motionbot.editor")
 
@@ -38,6 +39,8 @@ COLOR_PRESETS = {
     "bw": "hue=s=0,eq=contrast=1.12",
 }
 MUSIC_VOLUME = {"low": 0.08, "mid": 0.15, "high": 0.3}  # громкость музыки под голосом
+SFX_VOLUME = {"low": 0.25, "mid": 0.45, "high": 0.7}  # громкость вжухов
+MIX_LAYOUTS = ["behind", "full", "card", "top"]  # «вперемешку»: раскладки фото по очереди
 VIDEO_EXT = {".mp4", ".mov", ".m4v", ".webm", ".mkv"}  # перебивки могут быть видео
 AUDIO_EXT = {".mp3", ".m4a", ".wav", ".ogg", ".opus", ".aac", ".webm", ".mp4", ".flac"}
 
@@ -69,6 +72,10 @@ class EditOptions:
     music_track: str = "random"  # имя файла из music/, "random" или "custom"
     music_volume: str = "mid"
     custom_music: str = ""  # путь к звуку, который прислал клиент
+    # звуковые эффекты: вжух на появление фото, щелчок на заголовок и карточки
+    sfx: bool = False
+    sfx_track: str = "random"  # имя файла из sfx/whoosh/ или "random"
+    sfx_volume: str = "mid"
     # цвет
     color_preset: str = "bright"
     # обрезка
@@ -77,7 +84,7 @@ class EditOptions:
     smart_cut: bool = False  # ИИ выбирает самый интересный кусок длиной max_len
     # фото
     photos: bool = False
-    photo_mode: str = "overlay"  # overlay = поверх видео (как — photo_style), background = фоном за человеком
+    photo_mode: str = "overlay"  # overlay = поверх видео (как — photo_style), background = за человеком, mix = вперемешку
     photo_source: str = "user"  # user = пришлёт сам, web = поиск в интернете
     photo_files: list = field(default_factory=list)  # [[путь, ключевое слово], ...]
     photo_style: str = "card"  # card = карточка сверху, top = верхняя половина кадра, full = на весь экран
@@ -208,6 +215,29 @@ def pick_music(opt: EditOptions) -> Path | None:
     if chosen:
         return chosen[0]
     return random.choice(tracks) if tracks else None
+
+
+def sfx_tracks(kind: str = "whoosh") -> list[Path]:
+    return sorted(p for p in (SFX_DIR / kind).glob("*") if p.suffix.lower() in AUDIO_EXT)
+
+
+def pick_sfx(opt: EditOptions) -> Path | None:
+    tracks = sfx_tracks()
+    chosen = [t for t in tracks if t.name == opt.sfx_track]
+    return chosen[0] if chosen else (random.choice(tracks) if tracks else None)
+
+
+@functools.lru_cache(maxsize=64)
+def sfx_peak(path: Path) -> float:
+    """Через сколько секунд от начала звук самый громкий — так вжух «бьёт» ровно в момент появления фото."""
+    import numpy as np
+    raw = subprocess.run([FFMPEG, "-v", "error", "-i", str(path), "-ac", "1", "-ar", "8000", "-f", "s16le", "-"],
+                         capture_output=True).stdout
+    data = np.abs(np.frombuffer(raw, np.int16).astype(np.float32))
+    if not len(data):
+        return 0.0
+    env = np.convolve(data, np.ones(400) / 400, mode="same")  # огибающая по 50 мс
+    return float(np.argmax(env)) / 8000
 
 
 def download_audio_link(url: str, workdir: Path) -> Path:
@@ -367,10 +397,10 @@ def term_overlays(words: list, workdir: Path, opt: EditOptions, W: int, H: int, 
         if a < 0 or a > length - 1:
             continue
         b = min(a + show, length)
-        clash = [i for i, (_, x, y) in enumerate(result) if a < y + 0.1 and b > x - 0.1]
+        clash = [i for i, (_, x, y, _) in enumerate(result) if a < y + 0.1 and b > x - 0.1]
         if clash and all(i >= len(overlays) and a - result[i][1] >= 1.2 for i in clash):
             for i in clash:  # прошлая картинка к слову уже повисела секунду — убираем её раньше
-                result[i] = (result[i][0], result[i][1], a - 0.1)
+                result[i] = (result[i][0], result[i][1], a - 0.1, result[i][3])
         elif clash:
             continue  # не накладываем на другую картинку
         on_step(f"🧠 Ищу картинку: {label}")
@@ -380,7 +410,8 @@ def term_overlays(words: list, workdir: Path, opt: EditOptions, W: int, H: int, 
             log.warning("Картинка для «%s» не найдена: %s", query, e)
             path = None
         if path:
-            result.append((card_for(path, workdir, W, H, opt.photo_style, label), a, b))
+            layout = opt.photo_style if opt.photo_mode == "overlay" else "card"
+            result.append((card_for(path, workdir, W, H, layout, label), a, b, layout))
             shown.append(label)
     result.sort(key=lambda x: x[1])
     notes.append(f"🧠 Картинки к словам: {', '.join(shown)}" if shown else "🧠 Не нашёл, к каким словам показать картинки")
@@ -466,10 +497,14 @@ def ai_cached(workdir: Path, name: str, payload: str, fn, default):
     return result
 
 
+ZOOMS = [0, 0.12, 0.05, 0.16]  # крупность по фразам: общий, крупнее, чуть крупнее, совсем крупно
+
+
 def zoom_expr(lines: list[list], length: float) -> str | None:
-    """Наезд 10% на каждой второй фразе (как делают монтажёры, чтобы картинка «жила»)."""
-    parts = [f"between(t,{ln[0][0]:.2f},{ln[-1][1]:.2f})" for i, ln in enumerate(lines) if i % 2 == 1][:60]
-    return f"(1+0.1*({'+'.join(parts)}))" if parts else None
+    """Смена крупности на каждой фразе (как монтажёры режут «говорящую голову», чтобы картинка жила)."""
+    parts = [f"{ZOOMS[i % 4]}*between(t,{ln[0][0]:.2f},{ln[-1][1]:.2f})"
+             for i, ln in enumerate(lines) if ZOOMS[i % 4]][:90]
+    return f"(1+{'+'.join(parts)})" if parts else None
 
 
 def photo_check(query: str):
@@ -683,32 +718,16 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         notes.append("Фото не добавлены: нет ни одной картинки.")
     if photos and words is None and audio and any(photo_keys):
         words = _cached_words(base, workdir, opt, on_step)  # чтобы фото появлялись, когда о них говорят
-    video_src = base
-    if photos and opt.photo_mode == "background":
-        on_step("🖼 Меняю фон за человеком...")
-        still_keys = [k for p, k in zip(photos, photo_keys) if p.suffix.lower() not in VIDEO_EXT]
-        stills = [p for p in photos if p.suffix.lower() not in VIDEO_EXT]  # фон за человеком — только картинки
-        if len(stills) < len(photos):
-            notes.append("🎞 Видео-перебивки фоном не ставятся, взял только фото")
-        if not stills:
-            raise RuntimeError("Фоном за человеком можно ставить только фото, а прислали видео")
-        photos = stills
-        # фон меняется на 4 сек, когда о фото говорят, потом снова обычный — а не на всё видео
-        bg_slots = overlay_slots(still_keys, length, start, words, show=4.0)
-        key = hashlib.md5(json.dumps([str(base), opt.aspect, [str(p) for p in photos], start, length,
-                                      bg_slots]).encode()).hexdigest()[:8]
-        video_src = workdir / f"bg_{key}.mp4"
-        if not video_src.exists():
-            try:
-                import bgswap
-                import mediapipe  # noqa: F401
-            except ImportError:
-                raise RuntimeError("Для фото фоном нужна библиотека mediapipe: pip install mediapipe")
-            bgswap.replace_background(base, video_src, (W, H), fit, photos, bg_slots, start, length, on_step)
-        notes.append(f"🖼 Фон заменён на фото: {len(photos)} шт.")
-    elif photos:
-        label = {"full": "Фото на весь экран", "top": "Фото сверху"}.get(opt.photo_style, "Фото поверх видео")
-        notes.append(f"🖼 {label}: {len(photos)} шт.")
+    # раскладка каждого фото: overlay — как выбрано в photo_style, background — за человеком, mix — по очереди
+    if opt.photo_mode == "background":
+        layouts = ["behind"] * len(photos)
+    elif opt.photo_mode == "mix":
+        layouts = [MIX_LAYOUTS[i % len(MIX_LAYOUTS)] for i in range(len(photos))]
+    else:
+        layouts = [opt.photo_style] * len(photos)
+    if photos:
+        names = {"behind": "за человеком", "full": "на весь экран", "top": "сверху", "card": "карточкой"}
+        notes.append(f"🖼 Фото: {len(photos)} шт. ({', '.join(dict.fromkeys(names.get(x, x) for x in layouts))})")
 
     on_step("🎬 Собираю итоговое видео...")
     music = pick_music(opt) if opt.music else None
@@ -725,30 +744,52 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     # -ss/-t перед -i: ffmpeg берёт только нужный кусок, и время в нём начинается с 0 (как в субтитрах)
     cut = ["-ss", f"{start:.3f}", "-t", f"{length:.3f}"]
     inputs = [*cut, "-i", str(base.resolve())]
-    n_inputs, vid, aud, bg = 1, 0, 0, 0
-    if video_src != base:
-        inputs += ["-i", str(video_src.resolve())]  # уже вырезан нужный кусок
-        bg, n_inputs = 1, 2
+    n_inputs, vid, aud = 1, 0, 0
 
-    def add_image(path: Path) -> int:
+    def add_image(path: Path, dur: float = length) -> int:
         nonlocal n_inputs, inputs
         loop = ["-stream_loop", "-1"] if path.suffix.lower() in VIDEO_EXT else ["-loop", "1"]
-        inputs += [*loop, "-t", f"{length:.3f}", "-i", str(path.resolve())]
+        inputs += [*loop, "-t", f"{dur:.3f}", "-i", str(path.resolve())]
         n_inputs += 1
         return n_inputs - 1
 
-    overlays, media = [], []  # карточки-картинки (кадр готов) и перебивки-видео (кадрируем тут)
-    if photos and opt.photo_mode == "overlay":
-        for p, (a, b) in zip(photos, overlay_slots(photo_keys, length, start, words)):
-            if p.suffix.lower() in VIDEO_EXT:  # видео клиента — перебивкой в той же раскладке, что и фото
-                media.append((p, opt.photo_style, a, b))
-            else:
-                overlays.append((card_for(p, workdir, W, H, opt.photo_style, ""), a, b))
+    overlays, media = [], []  # (готовая картинка, начало, конец, раскладка) и (видео/перебивка, раскладка, начало, конец)
+    show = {"background": 4.0, "mix": 3.0}.get(opt.photo_mode, 2.5)
+    for p, layout, (a, b) in zip(photos, layouts, overlay_slots(photo_keys, length, start, words, show)):
+        if p.suffix.lower() in VIDEO_EXT:  # видео клиента — перебивкой в той же раскладке, что и фото
+            media.append((p, layout, a, b))
+        else:
+            overlays.append((card_for(p, workdir, W, H, "full" if layout == "behind" else layout, ""), a, b, layout))
     if opt.term_images:
         overlays = term_overlays(words or [], workdir, opt, W, H, start, length, overlays, on_step, notes, use_ai)
-    overlay_inputs = [(add_image(card), a, b) for card, a, b in overlays]
-    busy = [(a, b) for _, a, b in overlays] + [(a, b) for _, _, a, b in media]
+    busy = [(a, b) for _, a, b, _ in overlays] + [(m[2], m[3]) for m in media]
     media += [m for m in plan_media if not any(a < m[3] and m[2] < b for a, b in busy)]  # перебивки ИИ — без наложений
+
+    # человек поверх фото «за человеком» и карточек: фото не закрывают лицо
+    matte = [(a, b) for _, a, b, lay in overlays if lay in ("behind", "card")] + \
+            [(m[2], m[3]) for m in media if m[1] == "behind"]
+    mask_idx = None
+    if matte:
+        key = hashlib.md5(json.dumps([str(base), fit, start, length]).encode()).hexdigest()[:8]
+        mask = workdir / f"mask_{key}.mp4"
+        if not mask.exists():
+            try:
+                import bgswap
+                import mediapipe  # noqa: F401
+            except ImportError:
+                mask = None
+                if "behind" in layouts:
+                    raise RuntimeError("Для фото за человеком нужна библиотека mediapipe: pip install mediapipe")
+                notes.append("🧍 Карточки могут закрывать лицо: нет библиотеки mediapipe")
+            else:
+                on_step("🧍 Вырезаю человека из кадра...")
+                bgswap.person_mask(base, mask, fit, start, length, on_step)
+        if mask:
+            inputs += ["-i", str(mask.resolve())]  # уже вырезан нужный кусок
+            mask_idx, n_inputs = n_inputs, n_inputs + 1
+
+    # картинка приходит в ffmpeg только на время своего показа (быстрее, чем крутить её весь ролик)
+    overlay_inputs = [(add_image(card, b - a + 0.1), a, b, lay) for card, a, b, lay in overlays]
     media_inputs = [add_image(m[0]) for m in media]
     emoji_inputs = [add_image(e[0]) for e in emoji_events]
     music_idx = None
@@ -756,6 +797,22 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         inputs += ["-stream_loop", "-1", "-i", str(music.resolve())]
         music_idx = n_inputs
         n_inputs += 1
+    # звуковые эффекты: вжух на появление фото и перебивок, щелчок на заголовок и карточки
+    whoosh = pick_sfx(opt) if opt.sfx else None
+    pop = next(iter(sfx_tracks("pop")), None) if opt.sfx else None
+    sfx = []  # (номер входа, громкость, [время, ...])
+    if opt.sfx and not whoosh:
+        notes.append("Звуковые эффекты не добавлены: нет файлов в sfx/ (python tools/get_sfx.py)")
+    vol = SFX_VOLUME.get(opt.sfx_volume, 0.45)
+    for path, times, k in ((whoosh, sorted([a for a, _ in busy] + [m[2] for m in media if (m[2], m[3]) not in busy]), 1),
+                           (pop, ([0.0] if hook_text else []) + [c[0] for c in cards], 0.6)):
+        if path and times:
+            peak = sfx_peak(path)  # звук бьёт сильнее всего в момент появления, а не раньше
+            inputs += ["-i", str(path.resolve())]
+            sfx.append((n_inputs, vol * k, [max(t - peak, 0) for t in times]))
+            n_inputs += 1
+    if sfx:
+        notes.append(f"🔊 Звуковые эффекты: {sum(len(s[2]) for s in sfx)}")
 
     # --- видео ---
     if opt.aspect in SIZES:
@@ -766,21 +823,24 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
               f"[bg][fg]overlay=(W-w)/2:(H-h)/2")
     else:
         vf = f"[{vid}:v]scale={W}:{H}"
-    if bg:  # видео с заменённым фоном (кадр готового размера) — только на время слотов
-        on = "+".join(f"between(t,{a:.2f},{b:.2f})" for a, b in bg_slots)
-        vf += f"[pre];[pre][{bg}:v]overlay=0:0:enable='{on}'"
     if opt.color:
         vf += "," + COLOR_PRESETS.get(opt.color_preset, COLOR_PRESETS["bright"])
+    zoom = ""
     if opt.autozoom:
         z = zoom_expr(lines or (subs.build_lines(words, opt, start, end) if words else []), length)
         if z:
-            vf += (f",scale=w='trunc({W}*{z}/2)*2':h='trunc({H}*{z}/2)*2':eval=frame,"
-                   f"crop={W}:{H}:(iw-{W})/2:(ih-{H})/2")
+            zoom = (f",scale=w='trunc({W}*{z}/2)*2':h='trunc({H}*{z}/2)*2':eval=frame,"
+                    f"crop={W}:{H}:(iw-{W})/2:(ih-{H})/2")
+            vf += zoom
             notes.append("🔍 Автозум на фразах")
     last = None
-    if overlay_inputs or media_inputs or emoji_inputs:
+    if overlay_inputs or media_inputs or emoji_inputs or mask_idx is not None:
         vf += "[base]"
         last = "base"
+    if mask_idx is not None:  # копия кадра, где видно только человека (маска проходит тот же зум, что и кадр)
+        vf += (f";[base]split[base1][pc];[{mask_idx}:v]format=gray,scale={fit[0]}:{fit[1]},"
+               f"pad={W}:{H}:{(W - fit[0]) // 2}:{(H - fit[1]) // 2}:black{zoom}[mk];[pc][mk]alphamerge[person]")
+        last = "base1"
     top_h = int(H * 0.46) // 2 * 2  # высота перебивки сверху, как у карточки «top» (photos.make_card)
 
     def speaker_down(last: str, tag: str, on: str) -> tuple[str, str]:
@@ -789,26 +849,36 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         return (f";[{last}]split[sa{tag}][sb{tag}];[sb{tag}]crop={W}:{H - top_h}:0:{int(H * 0.12)}[sc{tag}];"
                 f"[sa{tag}][sc{tag}]overlay=0:{top_h}:{on}[sd{tag}]"), f"sd{tag}"
 
-    for j, (idx, a, b) in enumerate(overlay_inputs):
-        if opt.photo_style == "full":  # на весь экран: быстрое появление и исчезновение
-            fade_in, pos = 0.15, "0:0"
-        elif opt.photo_style == "top":  # верхняя половина: выезжает сверху
-            fade_in, pos = 0.2, f"0:'-h*max(0,1-(t-{a:.2f})/0.3)'"
-            down, last = speaker_down(last, f"c{j}", f"enable='between(t,{a:.2f},{b:.2f})'")
+    for j, (idx, a, b, layout) in enumerate(overlay_inputs):
+        T, on = f"(t-{a:.2f})", f"enable='between(t,{a:.2f},{b:.2f})'"
+        # затухания — до масштабирования: fade не терпит кадр, который меняет размер на ходу
+        fade_in = "" if layout == "full" else f"fade=t=in:st={a:.2f}:d={0.12 if layout == 'card' else 0.2}:alpha=1,"
+        fades = f"{fade_in}fade=t=out:st={max(b - 0.15, a):.2f}:d=0.15:alpha=1"
+        if layout in ("full", "behind"):
+            # наезд: резко из 115% в 100%, потом медленно до 106% (как «эффект Кена Бёрнса»)
+            z = f"if(lt({T},0.35),1.15-0.15*{T}/0.35,1+0.06*({T}-0.35)/{max(b - a - 0.35, 0.1):.2f})"
+            fx = f",scale=w='trunc({W}*{z}/2)*2':h='trunc({H}*{z}/2)*2':eval=frame,crop={W}:{H}"
+            if layout == "full":  # на весь экран — вспышка белым (размер после crop уже постоянный)
+                fx += f",fade=t=in:st={a:.2f}:d=0.15:color=white"
+            pos = "0:0"
+        elif layout == "top":  # верхняя половина: выезжает сверху, человек съезжает вниз
+            fx, pos = "", f"0:'-h*max(0,1-{T}/0.3)'"
+            down, last = speaker_down(last, f"c{j}", on)
             vf += down
-        else:  # карточка: выезжает сверху и плавно появляется
-            fade_in, pos = 0.25, f"(W-w)/2:'H*0.05-max(0,1-(t-{a:.2f})/0.25)*50'"
-        vf += (f";[{idx}:v]format=rgba,fade=t=in:st={a:.2f}:d={fade_in}:alpha=1,"
-               f"fade=t=out:st={max(b - 0.2, a):.2f}:d=0.2:alpha=1[p{j}];"
-               f"[{last}][p{j}]overlay={pos}:enable='between(t,{a:.2f},{b:.2f})'[o{j}]")
+        else:  # карточка: выпрыгивает (60% → 110% → 100%)
+            s = f"if(lt({T},0.12),0.6+0.5*{T}/0.12,if(lt({T},0.24),1.1-0.1*({T}-0.12)/0.12,1))"
+            fx, pos = f",scale=w='trunc(iw*{s}/2)*2':h=-2:eval=frame", "(W-w)/2:H*0.06"
+        vf += (f";[{idx}:v]setpts=PTS-STARTPTS+{a:.2f}/TB,format=rgba,{fades}{fx}[p{j}];"
+               f"[{last}][p{j}]overlay={pos}:{on}[o{j}]")
         last = f"o{j}"
     for j, (idx, (p, layout, a, b)) in enumerate(zip(media_inputs, media)):
         tag = f"m{j}"
         # видео-перебивка начинает играть с начала своего слота, а не с начала ролика
         src = f"[{idx}:v]setpts=PTS-STARTPTS+{a:.2f}/TB," if p.suffix.lower() in VIDEO_EXT else f"[{idx}:v]"
         on = f"enable='between(t,{a:.2f},{b:.2f})'"
-        if layout == "full":
-            vf += f";{src}{broll_fit(p, W, H, tag)}[p{tag}];[{last}][p{tag}]overlay=0:0:{on}[o{tag}]"
+        if layout in ("full", "behind"):
+            flash = f",fade=t=in:st={a:.2f}:d=0.15:color=white" if layout == "full" else ""
+            vf += f";{src}{broll_fit(p, W, H, tag)}{flash}[p{tag}];[{last}][p{tag}]overlay=0:0:{on}[o{tag}]"
         elif layout == "top":
             down, last = speaker_down(last, tag, on)
             vf += down + f";{src}{broll_fit(p, W, top_h, tag)}[p{tag}];[{last}][p{tag}]overlay=0:0:{on}[o{tag}]"
@@ -818,6 +888,10 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
                    f"fade=t=in:st={a:.2f}:d=0.25:alpha=1,fade=t=out:st={max(b - 0.2, a):.2f}:d=0.2:alpha=1[p{tag}];"
                    f"[{last}][p{tag}]overlay=(W-w)/2:'H*0.05-max(0,1-(t-{a:.2f})/0.25)*50':{on}[o{tag}]")
         last = f"o{tag}"
+    if mask_idx is not None:
+        on = "+".join(f"between(t,{a:.2f},{b:.2f})" for a, b in matte)
+        vf += f";[{last}][person]overlay=0:0:enable='{on}'[pm]"
+        last = "pm"
     if emoji_inputs:
         esize = int(H * 0.075)
         ex, ey = subs.emoji_position(opt, W, H, esize)
@@ -836,7 +910,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     vf += ",setsar=1,format=yuv420p[v]"
 
     # --- звук ---
-    af = ""
+    af, a_out = "", "amain" if sfx else "aout"
     music_fx = f"afade=t=in:st=0:d=0.5,afade=t=out:st={max(length - 1.5, 0):.2f}:d=1.5"
     if audio:
         af = f"[{aud}:a]anull"
@@ -850,12 +924,20 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
             af += (f",asplit[voice][side];[{music_idx}:a]volume={vol},{music_fx}[m];"
                    f"[m][side]sidechaincompress=threshold=0.03:ratio=6:attack=30:release=400[mduck];"
                    f"[voice][mduck]amix=inputs=2:duration=first:normalize=0")
-        af += "[aout]"
+        af += f"[{a_out}]"
     elif music:
         vol = MUSIC_VOLUME.get(opt.music_volume, 0.15) * 4
-        af = f"[{music_idx}:a]volume={vol},{music_fx}[aout]"
+        af = f"[{music_idx}:a]volume={vol},{music_fx}[{a_out}]"
     else:
-        af = f"anullsrc=r=44100:cl=stereo,atrim=0:{length:.3f}[aout]"  # тишина, чтобы склейка со слайдом работала
+        af = f"anullsrc=r=44100:cl=stereo,atrim=0:{length:.3f}[{a_out}]"  # тишина, чтобы склейка со слайдом работала
+    if sfx:  # каждый эффект — копия звука со своей задержкой, всё смешивается с основной дорожкой
+        labels = []
+        for i, (idx, v, times) in enumerate(sfx):
+            af += f";[{idx}:a]volume={v:.2f},asplit={len(times)}" + "".join(f"[x{i}_{n}]" for n in range(len(times)))
+            for n, t in enumerate(times):
+                af += f";[x{i}_{n}]adelay={int(t * 1000)}:all=1[y{i}_{n}]"
+                labels.append(f"[y{i}_{n}]")
+        af += f";[amain]{''.join(labels)}amix=inputs={len(labels) + 1}:duration=first:normalize=0[aout]"
 
     graph = vf + ";" + af
     out = workdir / "result.mp4"

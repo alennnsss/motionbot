@@ -117,7 +117,8 @@ FIELDS = {
     "sub_words": "int — слов на экране за раз: 1-4",
     "music_volume": '"low" | "mid" | "high"',
     "color_preset": '"bright" | "warm" | "cold" | "cinema" | "bw"',
-    "photo_mode": '"overlay" (поверх) | "background" (фоном за человеком)',
+    "photo_mode": '"overlay" (поверх) | "background" (за человеком) | "mix" (вперемешку: за человеком, на весь экран, карточкой, сверху)',
+    "sfx": "bool — звуковые эффекты: вжух, когда появляется фото",
     "smart_cut": "bool — выбрать самый интересный кусок (вместе с max_len)",
     "sub_anim": '"pop" (выпрыгивают) | "karaoke" (подсветка текущего слова) | "boxword" (плашка под текущим словом) | '
                 '"duo" (маленькие слова + большое акцентное) | "typewriter" (по одному слову) | "slide" (выезжают снизу) | '
@@ -155,7 +156,8 @@ def _valid(field: str, value, current):
         "aspect": {"9:16", "1:1", "4:5", "orig"}, "language": {"auto", "ru", "kk"},
         "sub_size": {"S", "M", "L", "XL"}, "sub_pos": {"bottom", "center", "top"},
         "sub_style": {"outline", "box", "caps"}, "music_volume": {"low", "mid", "high"},
-        "color_preset": {"bright", "warm", "cold", "cinema", "bw"}, "photo_mode": {"overlay", "background"},
+        "color_preset": {"bright", "warm", "cold", "cinema", "bw"}, "photo_mode": {"overlay", "background", "mix"},
+        "sfx_volume": {"low", "mid", "high"},
         "sub_font": {t for t, _, _ in styles.FONTS},
         "sub_anim": set(subs.ANIMATIONS), "photo_style": {"card", "top", "full"},
     }

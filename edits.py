@@ -30,11 +30,12 @@ HELP = (
     "• по одному слову\n"
     "• замени привет на сәлем (исправить слово в субтитрах)\n"
     "• убери музыку / другую музыку / музыку тише\n"
+    "• добавь вжухи / убери вжухи / вжухи тише\n"
     "• обрежь первые 3 сек / последние 2 сек / сделай 30 сек\n"
     "• сделай квадрат / вертикально 9:16\n"
     "• ярче / тёплый цвет / чёрно-белое\n"
     "• убери паузы / убери субтитры\n"
-    "• найди фото горы Алматы / убери фото / фото фоном\n"
+    "• найди фото горы Алматы / убери фото / фото фоном / фото вперемешку\n"
     "• караоке / плашка на слове / акцент / выезжают / пружинка / размытие / без анимации\n"
     "• подсветка зелёная / добавь эмодзи\n"
     "• картинки к словам / убери логотипы / фото на весь экран / фото на пол экрана\n"
@@ -240,6 +241,21 @@ def apply_edits(text: str, o: EditOptions) -> list[str]:
                     o.music = True
                     done.append("добавляю музыку")
 
+        # --- звуковые эффекты ---
+        if re.search(r"(вжух|звуков\w* эффект|звуки)", t):
+            if re.search(REMOVE, t):
+                o.sfx = False
+                done.append("убираю звуковые эффекты")
+            elif re.search(r"(тише|потише)", t):
+                o.sfx, o.sfx_volume = True, _step(VOLUMES, o.sfx_volume, -1)
+                done.append("вжухи тише")
+            elif re.search(r"(громче|погромче)", t):
+                o.sfx, o.sfx_volume = True, _step(VOLUMES, o.sfx_volume, +1)
+                done.append("вжухи громче")
+            else:
+                o.sfx = True
+                done.append("добавляю вжухи")
+
         # --- обрезка ---
         m = re.search(r"перв\w*\s+" + NUM, t) or re.search(r"начал\w*\s+(?:на\s+)?" + NUM, t)
         if m:
@@ -289,7 +305,10 @@ def apply_edits(text: str, o: EditOptions) -> list[str]:
             if re.search(REMOVE, t):
                 o.photos = False
                 done.append("убираю фото")
-            elif re.search(r"(фон|сзади|за мной)", t):
+            elif re.search(r"(вперемешку|по-разному|разн)", t):
+                o.photo_mode, o.photos = "mix", bool(o.photo_files)
+                done.append("фото вперемешку")
+            elif re.search(r"(фон|сзади|за мной|за человек)", t):
                 o.photo_mode, o.photos = "background", bool(o.photo_files)
                 done.append("фото фоном")
             elif re.search(r"(поверх|сверху|всплыва)", t):

@@ -1,4 +1,5 @@
-"""Замена фона за человеком на фото. Человека вырезает MediaPipe Selfie Segmentation (бесплатно, локально, быстро)."""
+"""Маска человека в кадре: MediaPipe Selfie Segmentation (бесплатно, локально, быстро).
+По маске человек рисуется поверх фото — фото «за человеком» и карточки не закрывают лицо."""
 
 import logging
 import subprocess
@@ -20,26 +21,12 @@ def _fps(path: Path) -> str:
     return rate if rate != "0/0" else "30/1"
 
 
-def _load_cover(path: Path, w: int, h: int) -> np.ndarray:
-    """Фото, растянутое на весь кадр с обрезкой краёв."""
-    out = subprocess.run([FFMPEG, "-loglevel", "error", "-i", str(path), "-vf",
-                          f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}",
-                          "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True)
-    return np.frombuffer(out.stdout, np.uint8).reshape(h, w, 3).astype(np.float32)
-
-
-def replace_background(src: Path, dst: Path, size: tuple[int, int], fit: tuple[int, int],
-                       photos: list[Path], slots: list[tuple[float, float]], start: float = 0, length: float = 0,
-                       on_progress=None):
-    """Кадр видео (размер fit) кладётся по центру кадра size, а всё, что не человек, заменяется фото.
-    Обрабатывается только кусок [start, start+length]. slots — для каждого фото (начало, конец) от начала куска."""
+def person_mask(src: Path, dst: Path, fit: tuple[int, int], start: float = 0, length: float = 0, on_progress=None):
+    """Видео-маска размером fit: белое — человек, чёрное — всё остальное. Только кусок [start, start+length]."""
     import mediapipe as mp
     from mediapipe.tasks.python import BaseOptions, vision
 
-    W, H = size
     fw, fh = fit
-    x0, y0 = (W - fw) // 2, (H - fh) // 2
-    backgrounds = [_load_cover(p, W, H) for p in photos]
     fps_str = _fps(src)
     num, den = (int(x) for x in fps_str.split("/"))
     fps = num / den if den else 30.0
@@ -53,8 +40,8 @@ def replace_background(src: Path, dst: Path, size: tuple[int, int], fit: tuple[i
     window = ["-ss", f"{start:.3f}", "-t", f"{length:.3f}"] if length else []
     reader = subprocess.Popen([FFMPEG, "-loglevel", "error", *window, "-i", str(src), "-vf", f"scale={fw}:{fh}",
                                "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
-    writer = subprocess.Popen([FFMPEG, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
-                               "-s", f"{W}x{H}", "-r", fps_str, "-i", "-", "-c:v", "libx264", "-preset", "veryfast",
+    writer = subprocess.Popen([FFMPEG, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "gray",
+                               "-s", f"{fw}x{fh}", "-r", fps_str, "-i", "-", "-c:v", "libx264", "-preset", "veryfast",
                                "-crf", "18", "-pix_fmt", "yuv420p", str(dst)], stdin=subprocess.PIPE)
     frame_bytes = fw * fh * 3
     i = 0
@@ -73,16 +60,10 @@ def replace_background(src: Path, dst: Path, size: tuple[int, int], fit: tuple[i
             if prev_mask is not None:
                 mask = 0.6 * mask + 0.4 * prev_mask  # меньше мерцания между кадрами
             prev_mask = mask
-            m = mask[..., None]
-
-            k = next((j for j, (a, b) in enumerate(slots) if a <= t < b), len(slots) - 1)
-            out = backgrounds[k].copy()
-            region = out[y0:y0 + fh, x0:x0 + fw]
-            out[y0:y0 + fh, x0:x0 + fw] = frame * m + region * (1 - m)
-            writer.stdin.write(out.astype(np.uint8).tobytes())
+            writer.stdin.write((mask * 255).astype(np.uint8).tobytes())
             i += 1
             if on_progress and i % 150 == 0:
-                on_progress(f"🖼 Меняю фон... {t:.0f} сек")
+                on_progress(f"🧍 Вырезаю человека из кадра... {t:.0f} сек")
     finally:
         reader.stdout.close()
         reader.wait()
@@ -90,5 +71,5 @@ def replace_background(src: Path, dst: Path, size: tuple[int, int], fit: tuple[i
         writer.wait()
         segmenter.close()
     if writer.returncode != 0 or i == 0:
-        raise RuntimeError("Не получилось заменить фон")
-    log.info("Фон заменён: %d кадров", i)
+        raise RuntimeError("Не получилось вырезать человека из кадра")
+    log.info("Маска человека: %d кадров", i)

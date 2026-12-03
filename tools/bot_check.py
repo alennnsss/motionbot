@@ -16,7 +16,7 @@ from editor import EditOptions  # noqa: E402
 
 # меню и вопросы
 questions = {q[0]: [v for _, v in q[2]] for q in bot.questions_for("photos")}
-assert set(questions["photo_mode"]) == {"overlay", "background"}, questions
+assert set(questions["photo_mode"]) == {"overlay", "background", "mix"}, questions
 assert set(questions["photo_style"]) == {"card", "top", "full"}, questions
 bot.main_menu(EditOptions())
 
