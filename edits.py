@@ -1,0 +1,330 @@
+"""Разбор правок, которые клиент пишет текстом после готового ролика.
+
+Без платного ИИ: ищем ключевые слова. Например:
+  «субтитры больше и жёлтые», «убери музыку», «обрежь первые 3 сек»,
+  «замени привет на сәлем», «сделай квадрат», «музыку тише».
+"""
+
+import re
+
+import editor
+import styles
+from editor import EditOptions
+
+SIZES = list(editor.SUB_SIZES)  # S, M, L, XL
+VOLUMES = ["low", "mid", "high"]
+
+SUB_WORDS = r"(субтитр|текст|шрифт|букв|надпис)"
+COLOR_WORDS = [("бел", "white"), ("ж[её]лт", "yellow"), ("золот", "gold"), ("оранж", "orange"), ("красн", "red"),
+               ("малин", "crimson"), ("розов", "pink"), ("сирен", "lilac"), ("фиолет", "purple"), ("син", "blue"),
+               ("голуб", "cyan"), ("бирюз", "turquoise"), ("зел[её]н", "green"), ("лайм", "lime"), ("салат", "lime"),
+               ("беж", "beige"), ("ч[её]рн", "black")]
+REMOVE = r"(убери|убрать|без|удали|выключи|отключи|не нужн)"
+NUM = r"(\d+(?:[.,]\d+)?)"
+
+HELP = (
+    "Напиши, что поменять, обычными словами. Например:\n"
+    "• субтитры больше / меньше\n"
+    "• субтитры жёлтые, сверху, на плашке, капсом\n"
+    "• шрифт 3 / шрифт Lobster / цвет субтитров #FF8800\n"
+    "• по одному слову\n"
+    "• замени привет на сәлем (исправить слово в субтитрах)\n"
+    "• убери музыку / другую музыку / музыку тише\n"
+    "• добавь вжухи / убери вжухи / вжухи тише\n"
+    "• обрежь первые 3 сек / последние 2 сек / сделай 30 сек\n"
+    "• сделай квадрат / вертикально 9:16\n"
+    "• ярче / тёплый цвет / чёрно-белое\n"
+    "• убери паузы / убери субтитры\n"
+    "• найди фото горы Алматы / убери фото / фото фоном / фото вперемешку\n"
+    "• караоке / плашка на слове / акцент / выезжают / пружинка / размытие / без анимации\n"
+    "• подсветка зелёная / добавь эмодзи\n"
+    "• картинки к словам / убери логотипы / фото на весь экран / фото на пол экрана\n"
+    "• заголовок: 3 ошибки новичков / убери заголовок\n"
+    "• слайд: Пиши «ХОЧУ» в директ / убери слайд\n"
+    "• убери слова-паразиты / добавь зум / убери шум\n"
+    "• пришли ссылку на сайт — возьму с него информацию\n\n"
+    "Можно несколько правок сразу, каждую с новой строки."
+)
+
+
+def _num(s: str) -> float:
+    return float(s.replace(",", "."))
+
+
+def _step(values: list, current, delta: int):
+    i = values.index(current) if current in values else 0
+    return values[max(0, min(len(values) - 1, i + delta))]
+
+
+def apply_edits(text: str, o: EditOptions) -> list[str]:
+    """Меняет настройки o по тексту. Возвращает список понятых правок (пустой, если ничего не понял)."""
+    done = []
+    for part in re.split(r"[\n;]+", text):
+        t = part.lower().strip()
+        if not t:
+            continue
+
+        # исправление слова в субтитрах: «замени X на Y»
+        m = re.search(r"замени\s+[«\"']?(.+?)[»\"']?\s+на\s+[«\"']?(.+?)[»\"']?\s*$", part.strip(), re.IGNORECASE)
+        if m:
+            o.replacements.append((m.group(1), m.group(2)))
+            o.subtitles = True
+            done.append(f"заменю «{m.group(1)}» на «{m.group(2)}» в субтитрах")
+            continue
+
+        # свой текст финального слайда и заголовка: «слайд: Звони сейчас», «заголовок: 3 ошибки новичков»
+        m = re.search(r"(?:финальн\w*\s+)?(?:слайд\w*|в конце напиши)\s*[:—-]\s*(.+)$", part.strip(), re.IGNORECASE)
+        if m:
+            o.cta, o.cta_text = True, m.group(1).strip(" «»\"")[:150]
+            done.append(f"финальный слайд: «{o.cta_text}»")
+            continue
+        m = re.search(r"заголов\w*\s*[:—-]\s*(.+)$", part.strip(), re.IGNORECASE)
+        if m:
+            o.hook, o.hook_text = True, m.group(1).strip(" «»\"")[:80]
+            done.append(f"заголовок: «{o.hook_text}»")
+            continue
+
+        sub_ctx = re.search(SUB_WORDS, t)
+
+        # --- новые фишки ---
+        if re.search(r"(картинк\w* к слов|логотип|картинки сам|показывай картинк)", t):
+            o.term_images = not re.search(REMOVE, t)
+            done.append("картинки к словам" if o.term_images else "без картинок к словам")
+            continue
+        if re.search(r"(фото|картинк|перебивк)", t) and re.search(r"(весь экран|полный экран|на экран|во весь)", t):
+            o.photo_style = "full"
+            done.append("картинки на весь экран")
+            continue
+        if (re.search(r"(фото|картинк|перебивк)", t) and re.search(r"(пол экран|полэкран|половин|верхн)", t)
+                or re.search(r"(пополам|раздели\w* экран)", t)):
+            o.photo_style = "top"
+            done.append("картинки в верхней половине")
+            continue
+        if re.search(r"(фото|картинк)", t) and re.search(r"карточк", t):
+            o.photo_style = "card"
+            done.append("картинки карточкой")
+            continue
+        if re.search(r"(слайд|концовк)", t):
+            o.cta = not re.search(REMOVE, t)
+            done.append("финальный слайд" if o.cta else "без финального слайда")
+        if re.search(r"заголов", t):
+            o.hook = not re.search(REMOVE, t)
+            if re.search(r"(друг|нов|смени|поменяй)", t):
+                o.hook_text = ""
+            done.append("заголовок в начале" if o.hook else "без заголовка")
+        if re.search(r"(паразит|э-э|экань|мычан)", t):
+            o.remove_fillers = not re.search(r"(верни|не убирай|оставь)", t)
+            done.append("убираю слова-паразиты" if o.remove_fillers else "слова-паразиты оставляю")
+        if re.search(r"(зум|приближ|наезд)", t):
+            o.autozoom = not re.search(REMOVE, t)
+            done.append("автозум" if o.autozoom else "без автозума")
+        if re.search(r"(шум|чище звук|звук чище|чистый звук|эхо)", t):
+            o.audio_clean = not re.search(r"(верни|не трогай|оставь)", t)
+            done.append("чищу звук" if o.audio_clean else "звук без обработки")
+        if re.search(r"(эмодзи|смайл|ключев\w* слов)", t):
+            o.sub_keywords = not re.search(REMOVE, t)
+            done.append("ключевые слова и эмодзи" if o.sub_keywords else "без эмодзи и выделения")
+        if re.search(r"(подсвет|выдел)", t):
+            for pattern, color in COLOR_WORDS:
+                if re.search(pattern, t):
+                    o.sub_hl_color = color
+                    done.append(f"цвет подсветки: {color}")
+                    break
+        anim = ("none" if re.search(r"без анимац", t) else "karaoke" if re.search(r"(караоке|подсвечива)", t)
+                else "boxword" if re.search(r"плашк\w* (на|под) (слов|текущ)", t)
+                else "duo" if re.search(r"(акцент|больш\w* слов\w* внизу|главн\w* слов\w* крупн)", t)
+                else "slide" if re.search(r"(выезжа|снизу вверх)", t) else "bounce" if re.search(r"пружин", t)
+                else "blur" if re.search(r"размыт", t)
+                else "pop" if re.search(r"(выпрыг|прыга)", t) else "typewriter" if re.search(r"(печата|по одному появл)", t)
+                else "fade" if sub_ctx and re.search(r"плавн", t) else None)
+        if anim:
+            o.sub_anim, o.subtitles = anim, True
+            done.append(f"анимация субтитров: {anim}")
+
+        # --- субтитры ---
+        if re.search(r"субтитр", t) and re.search(REMOVE, t):
+            o.subtitles = False
+            done.append("убираю субтитры")
+        elif re.search(r"(добавь|сделай|нужны|включи|верни).*субтитр", t):
+            o.subtitles = True
+            done.append("добавляю субтитры")
+        if sub_ctx:
+            if re.search(r"(больше|крупн|увелич)", t):
+                o.sub_size = _step(SIZES, o.sub_size, +1)
+                o.subtitles = True
+                done.append("субтитры крупнее")
+            elif re.search(r"(меньше|мельче|уменьш)", t):
+                o.sub_size = _step(SIZES, o.sub_size, -1)
+                o.subtitles = True
+                done.append("субтитры мельче")
+            hex_color = re.search(r"#?\b([0-9a-f]{6})\b", t)
+            if hex_color:
+                o.sub_color = "#" + hex_color.group(1).upper()
+                done.append(f"цвет субтитров: {o.sub_color}")
+            else:
+                for pattern, color in COLOR_WORDS:
+                    if re.search(pattern, t) and not re.search(r"ч[её]рно-бел", t):
+                        o.sub_color = color
+                        o.subtitles = True
+                        done.append(f"цвет субтитров: {color}")
+                        break
+            m = re.search(r"шрифт\w*\s+(?:номер\s+)?(\d+)", t)
+            if m and 1 <= int(m.group(1)) <= len(styles.FONTS):
+                o.sub_font = styles.FONTS[int(m.group(1)) - 1][0]
+                done.append(f"шрифт: {o.sub_font}")
+            else:
+                for title, _, _ in styles.FONTS:
+                    if title.lower() in t:
+                        o.sub_font = title
+                        done.append(f"шрифт: {title}")
+                        break
+            if re.search(r"(вверх|сверху|наверх)", t):
+                o.sub_pos = "top"
+                done.append("субтитры сверху")
+            elif re.search(r"(центр|середин)", t):
+                o.sub_pos = "center"
+                done.append("субтитры по центру")
+            elif re.search(r"(вниз|снизу)", t):
+                o.sub_pos = "bottom"
+                done.append("субтитры снизу")
+            if re.search(r"(плашк|фон)", t):
+                o.sub_style = "box"
+                done.append("субтитры на плашке")
+            elif re.search(r"(капс|заглавн|большими букв)", t):
+                o.sub_style = "caps"
+                done.append("субтитры капсом")
+            elif re.search(r"обводк", t):
+                o.sub_style = "outline"
+                done.append("субтитры с обводкой")
+        if re.search(r"по (одному|1) слов", t):
+            o.sub_words = 1
+            done.append("по одному слову")
+        elif re.search(r"по (2|3|два|три|2-3)", t):
+            o.sub_words = 3
+            done.append("по 2–3 слова")
+        elif re.search(r"(цел.. фраз|предложени)", t):
+            o.sub_words = 4  # больше 4 слов в строке не ставим: читается плохо
+            done.append("по 4 слова")
+        if re.search(r"(казах|қазақ)", t):
+            o.language = "kk"
+            done.append("язык речи: казахский")
+        elif re.search(r"(на русском|русский язык|по-русски)", t):
+            o.language = "ru"
+            done.append("язык речи: русский")
+
+        # --- музыка ---
+        if re.search(r"музык", t):
+            if re.search(REMOVE, t):
+                o.music = False
+                done.append("убираю музыку")
+            elif re.search(r"(тише|потише)", t):
+                o.music_volume = _step(VOLUMES, o.music_volume, -1)
+                done.append("музыка тише")
+            elif re.search(r"(громче|погромче)", t):
+                o.music_volume = _step(VOLUMES, o.music_volume, +1)
+                done.append("музыка громче")
+            elif re.search(r"(друг|смени|поменяй|замени)", t):
+                tracks = [p.name for p in editor.music_tracks()]
+                if tracks:
+                    i = tracks.index(o.music_track) if o.music_track in tracks else -1
+                    o.music_track = tracks[(i + 1) % len(tracks)]
+                    o.music = True
+                    done.append(f"музыка: {o.music_track.rsplit('.', 1)[0]}")
+            else:
+                m = re.search(r"(\d+)", t)
+                tracks = editor.music_tracks()
+                if m and 1 <= int(m.group(1)) <= len(tracks):
+                    o.music_track = tracks[int(m.group(1)) - 1].name
+                    o.music = True
+                    done.append(f"музыка: {tracks[int(m.group(1)) - 1].stem}")
+                elif re.search(r"(добавь|включи|нужна|верни)", t):
+                    o.music = True
+                    done.append("добавляю музыку")
+
+        # --- звуковые эффекты ---
+        if re.search(r"(вжух|звуков\w* эффект|звуки)", t):
+            if re.search(REMOVE, t):
+                o.sfx = False
+                done.append("убираю звуковые эффекты")
+            elif re.search(r"(тише|потише)", t):
+                o.sfx, o.sfx_volume = True, _step(VOLUMES, o.sfx_volume, -1)
+                done.append("вжухи тише")
+            elif re.search(r"(громче|погромче)", t):
+                o.sfx, o.sfx_volume = True, _step(VOLUMES, o.sfx_volume, +1)
+                done.append("вжухи громче")
+            else:
+                o.sfx = True
+                done.append("добавляю вжухи")
+
+        # --- обрезка ---
+        m = re.search(r"перв\w*\s+" + NUM, t) or re.search(r"начал\w*\s+(?:на\s+)?" + NUM, t)
+        if m:
+            o.trim_start = _num(m.group(1))
+            done.append(f"обрезаю первые {m.group(1)} сек")
+        m = re.search(r"последн\w*\s+" + NUM, t) or re.search(r"конец\s+(?:на\s+)?" + NUM, t)
+        if m:
+            o.trim_end = _num(m.group(1))
+            done.append(f"обрезаю последние {m.group(1)} сек")
+        m = re.search(r"(?:сделай|до|короче до|длин\w*)\s+" + NUM + r"\s*(?:сек|с\b)", t)
+        if m and not re.search(r"(перв|последн)", t):
+            o.max_len = int(_num(m.group(1)))
+            done.append(f"длина до {o.max_len} сек")
+        if re.search(r"(не обрезай|полную длин|верни длин)", t):
+            o.trim_start = o.trim_end = 0
+            o.max_len = 0
+            done.append("без обрезки")
+
+        # --- формат ---
+        if re.search(r"(9:16|вертикал)", t):
+            o.aspect = "9:16"
+            done.append("формат 9:16")
+        elif re.search(r"(1:1|квадрат)", t):
+            o.aspect = "1:1"
+            done.append("формат 1:1")
+        elif re.search(r"4:5", t):
+            o.aspect = "4:5"
+            done.append("формат 4:5")
+        elif re.search(r"(оригинал|горизонт|16:9)", t):
+            o.aspect = "orig"
+            done.append("исходный формат")
+
+        # --- цвет картинки ---
+        if re.search(r"(цвет|ярк|тепл|тёпл|холодн|ч/б|ч[её]рно-бел|кино)", t) and not sub_ctx:
+            if re.search(r"(без цвет|убери цвет|верни цвет|обычн\w* цвет)", t):
+                o.color = False
+                done.append("без цветокоррекции")
+            else:
+                preset = ("warm" if re.search(r"т[её]пл", t) else "cold" if re.search(r"холодн", t)
+                          else "bw" if re.search(r"(ч/б|ч[её]рно-бел)", t) else "cinema" if re.search(r"кино", t)
+                          else "bright")
+                o.color, o.color_preset = True, preset
+                done.append(f"цвет: {preset}")
+
+        # --- фото ---
+        if re.search(r"фото|картинк", t):
+            if re.search(REMOVE, t):
+                o.photos = False
+                done.append("убираю фото")
+            elif re.search(r"(вперемешку|по-разному|разн)", t):
+                o.photo_mode, o.photos = "mix", bool(o.photo_files)
+                done.append("фото вперемешку")
+            elif re.search(r"(фон|сзади|за мной|за человек)", t):
+                o.photo_mode, o.photos = "background", bool(o.photo_files)
+                done.append("фото фоном")
+            elif re.search(r"(поверх|сверху|всплыва)", t):
+                o.photo_mode, o.photos = "overlay", bool(o.photo_files)
+                done.append("фото поверх видео")
+
+        # --- паузы и переходы ---
+        if re.search(r"пауз", t):
+            if re.search(r"(верни|не убирай|оставь)", t):
+                o.cut_silence = False
+                done.append("паузы оставляю")
+            else:
+                o.cut_silence = True
+                done.append("убираю паузы")
+        if re.search(r"(переход|плавн|затухан)", t) and not anim:
+            o.fades = not re.search(REMOVE, t)
+            done.append("плавные переходы" if o.fades else "без переходов")
+
+    return done

@@ -1,0 +1,71 @@
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+BASE_DIR = Path(__file__).parent
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x}
+
+# Адрес локального Bot API сервера (например http://localhost:8081).
+# Пусто = обычный api.telegram.org с лимитом 20 МБ на скачивание.
+LOCAL_API_URL = os.getenv("LOCAL_API_URL", "").strip()
+
+# small / medium / large-v3-turbo / large-v3. Чем больше, тем точнее (особенно казахский), но медленнее.
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "large-v3-turbo")
+WORKERS = int(os.getenv("WORKERS", "1"))
+
+# Лимиты тарифов (1 бесплатное видео, дальше платно; админам всё бесплатно). false = без ограничений, для теста.
+LIMITS_ENABLED = os.getenv("LIMITS_ENABLED", "true").lower() == "true"
+
+
+def _ffmpeg_full_dir() -> str | None:
+    """На macOS обычный ffmpeg из Homebrew не умеет субтитры, а ffmpeg-full умеет, но лежит не в PATH."""
+    for d in ["/opt/homebrew/opt/ffmpeg-full/bin", "/usr/local/opt/ffmpeg-full/bin",
+              str(Path.home() / ".homebrew/opt/ffmpeg-full/bin")]:
+        if Path(d, "ffmpeg").exists():
+            return d
+    return None
+
+
+_full = _ffmpeg_full_dir()
+FFMPEG = os.getenv("FFMPEG") or (f"{_full}/ffmpeg" if _full else "ffmpeg")
+FFPROBE = os.getenv("FFPROBE") or (f"{_full}/ffprobe" if _full else "ffprobe")
+
+# Бесплатный ключ Pexels для поиска фото (pexels.com/api). Без ключа ищем в Openverse и Wikimedia.
+PEXELS_API_KEY = os.getenv("PEXELS_API_KEY", "").strip()
+
+# Бесплатная локальная ИИ-модель (Ollama). Если Ollama не запущена, бот работает без неё.
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434").rstrip("/")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
+# Модель, которая видит картинки: проверяет, что найденное фото правда про то, что искали (пусто = не проверять)
+OLLAMA_VISION_MODEL = os.getenv("OLLAMA_VISION_MODEL", "qwen3.5:9b").strip()
+
+# Claude API (console.anthropic.com). Если ключ есть — весь ИИ работает через Claude, иначе через Ollama.
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
+CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-opus-5-5").strip()
+
+# Админ-панель: http://localhost:8080 (пусто = выключена)
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "").strip()
+ADMIN_HOST = os.getenv("ADMIN_HOST", "127.0.0.1")  # 127.0.0.1 = открывается только на этом компьютере
+ADMIN_PORT = int(os.getenv("ADMIN_PORT", "8080"))
+
+WORK_DIR = BASE_DIR / "work"
+DICTIONARY_FILE = BASE_DIR / "dictionary.txt"
+MODELS_DIR = BASE_DIR / "models"
+FONTS_DIR = BASE_DIR / "fonts"
+PREVIEWS_DIR = BASE_DIR / "previews"
+MUSIC_DIR = BASE_DIR / "music"
+SFX_DIR = BASE_DIR / "sfx"  # звуковые эффекты: whoosh/ и pop/ (tools/get_sfx.py)
+DB_PATH = Path(os.getenv("DB_PATH") or BASE_DIR / "motionbot.db")  # на сервере — на постоянном диске (/data)
+
+# Лимиты Telegram Bot API
+if LOCAL_API_URL:
+    MAX_DOWNLOAD_MB = 2000
+    MAX_UPLOAD_MB = 2000
+else:
+    MAX_DOWNLOAD_MB = 20
+    MAX_UPLOAD_MB = 50

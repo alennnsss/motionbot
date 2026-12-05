@@ -1,0 +1,209 @@
+import sqlite3
+from datetime import date, datetime, timedelta
+
+import plans
+from config import ADMIN_IDS, DB_PATH, LIMITS_ENABLED
+
+conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+conn.row_factory = sqlite3.Row
+conn.executescript(
+    """
+    CREATE TABLE IF NOT EXISTS users (
+        user_id    INTEGER PRIMARY KEY,
+        pro_until  TEXT,
+        credits    INTEGER NOT NULL DEFAULT 0,
+        used_today INTEGER NOT NULL DEFAULT 0,
+        day        TEXT
+    );
+    CREATE TABLE IF NOT EXISTS user_words (
+        user_id INTEGER,
+        word    TEXT,
+        PRIMARY KEY (user_id, word)
+    );
+    CREATE TABLE IF NOT EXISTS payments (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id    INTEGER,
+        product    TEXT,
+        stars      INTEGER,
+        charge_id  TEXT,
+        created    TEXT
+    );
+    CREATE TABLE IF NOT EXISTS videos (
+        id       INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id  INTEGER,
+        created  TEXT,
+        duration REAL,
+        options  TEXT,
+        status   TEXT,      -- queued / done / error
+        error    TEXT,
+        is_edit  INTEGER DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS user_fixes (   -- исправления слов из правок клиента: «замени Маша на Магжан»
+        user_id INTEGER,
+        wrong   TEXT,
+        right   TEXT,
+        PRIMARY KEY (user_id, wrong)
+    );
+    """
+)
+
+# новые колонки в users (для старых баз добавляем, если их нет)
+_cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}
+for _name, _type in [("username", "TEXT"), ("first_name", "TEXT"), ("created", "TEXT"), ("last_seen", "TEXT"),
+                     ("blocked", "INTEGER DEFAULT 0"), ("note", "TEXT"),
+                     ("free_used", "INTEGER NOT NULL DEFAULT 0")]:
+    if _name not in _cols:
+        conn.execute(f"ALTER TABLE users ADD COLUMN {_name} {_type}")
+conn.commit()
+
+
+def get_user(user_id: int) -> sqlite3.Row:
+    conn.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+    today = date.today().isoformat()
+    # новый день — обнуляем счётчик
+    conn.execute(
+        "UPDATE users SET used_today = 0, day = ? WHERE user_id = ? AND (day IS NULL OR day != ?)",
+        (today, user_id, today),
+    )
+    conn.commit()
+    return conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+
+
+def is_pro(user: sqlite3.Row) -> bool:
+    return bool(user["pro_until"]) and datetime.fromisoformat(user["pro_until"]) > datetime.now()
+
+
+def check_quota(user_id: int, duration: float) -> tuple[bool, str, str]:
+    """Можно ли обработать видео. Возвращает (можно, причина_отказа, что_списать: "" / free / pro / credit)."""
+    if not LIMITS_ENABLED or user_id in ADMIN_IDS:
+        return True, "", ""
+    user = get_user(user_id)
+    if duration > plans.PRO_MAX_SEC:
+        return False, f"Видео длиннее {plans.PRO_MAX_SEC // 60} минут, такие не обрабатываю.", ""
+    if is_pro(user) and user["used_today"] < plans.PRO_DAILY:
+        return True, "", "pro"
+    if user["free_used"] < plans.FREE_VIDEOS and duration <= plans.FREE_MAX_SEC:
+        return True, "", "free"
+    if user["credits"] > 0:
+        return True, "", "credit"
+
+    if is_pro(user):
+        reason = f"Лимит Pro на сегодня исчерпан ({plans.PRO_DAILY} видео)."
+    elif user["free_used"] < plans.FREE_VIDEOS:
+        reason = f"Бесплатное видео — до {plans.FREE_MAX_SEC} секунд."
+    else:
+        reason = "Бесплатное видео уже использовано."
+    return False, reason + " Купить Pro или разовое видео: /plans", ""
+
+
+_CHARGE_SQL = {  # что списать / вернуть за видео
+    "free": ("free_used = free_used + 1", "free_used = MAX(free_used - 1, 0)"),
+    "pro": ("used_today = used_today + 1", "used_today = MAX(used_today - 1, 0)"),
+    "credit": ("credits = credits - 1", "credits = credits + 1"),
+}
+
+
+def consume(user_id: int, charge: str):
+    if charge:
+        conn.execute(f"UPDATE users SET {_CHARGE_SQL[charge][0]} WHERE user_id = ?", (user_id,))
+        conn.commit()
+
+
+def refund(user_id: int, charge: str):
+    if charge:
+        conn.execute(f"UPDATE users SET {_CHARGE_SQL[charge][1]} WHERE user_id = ?", (user_id,))
+        conn.commit()
+
+
+def add_pro_days(user_id: int, days: int):
+    user = get_user(user_id)
+    start = datetime.fromisoformat(user["pro_until"]) if is_pro(user) else datetime.now()
+    until = start + timedelta(days=days)
+    conn.execute("UPDATE users SET pro_until = ? WHERE user_id = ?", (until.isoformat(timespec="seconds"), user_id))
+    conn.commit()
+
+
+def add_credits(user_id: int, amount: int):
+    get_user(user_id)
+    conn.execute("UPDATE users SET credits = credits + ? WHERE user_id = ?", (amount, user_id))
+    conn.commit()
+
+
+def save_payment(user_id: int, product: str, stars: int, charge_id: str):
+    conn.execute(
+        "INSERT INTO payments (user_id, product, stars, charge_id, created) VALUES (?, ?, ?, ?, ?)",
+        (user_id, product, stars, charge_id, datetime.now().isoformat(timespec="seconds")),
+    )
+    conn.commit()
+
+
+# ---------- словарь имён и слов для распознавания речи ----------
+
+def get_words(user_id: int) -> list[str]:
+    return [r["word"] for r in conn.execute("SELECT word FROM user_words WHERE user_id = ? ORDER BY rowid", (user_id,))]
+
+
+def add_words(user_id: int, words: list[str]):
+    conn.executemany("INSERT OR IGNORE INTO user_words (user_id, word) VALUES (?, ?)",
+                     [(user_id, w.strip()) for w in words if w.strip()])
+    conn.commit()
+
+
+def del_word(user_id: int, word: str):
+    conn.execute("DELETE FROM user_words WHERE user_id = ? AND lower(word) = lower(?)", (user_id, word))
+    conn.commit()
+
+
+# ---------- для админ-панели (CRM) ----------
+
+def now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def touch_user(user_id: int, username: str | None, first_name: str | None):
+    """Запоминаем пользователя и время последней активности."""
+    get_user(user_id)
+    conn.execute("UPDATE users SET username = ?, first_name = ?, last_seen = ?, created = COALESCE(created, ?) "
+                 "WHERE user_id = ?", (username, first_name, now(), now(), user_id))
+    conn.commit()
+
+
+def is_blocked(user_id: int) -> bool:
+    row = conn.execute("SELECT blocked FROM users WHERE user_id = ?", (user_id,)).fetchone()
+    return bool(row and row["blocked"])
+
+
+def set_blocked(user_id: int, blocked: bool):
+    conn.execute("UPDATE users SET blocked = ? WHERE user_id = ?", (int(blocked), user_id))
+    conn.commit()
+
+
+def set_note(user_id: int, note: str):
+    conn.execute("UPDATE users SET note = ? WHERE user_id = ?", (note, user_id))
+    conn.commit()
+
+
+def add_video(user_id: int, duration: float, options: str, is_edit: bool) -> int:
+    cur = conn.execute("INSERT INTO videos (user_id, created, duration, options, status, is_edit) "
+                       "VALUES (?, ?, ?, ?, 'queued', ?)", (user_id, now(), duration, options, int(is_edit)))
+    conn.commit()
+    return cur.lastrowid
+
+
+def finish_video(video_id: int, error: str | None = None):
+    conn.execute("UPDATE videos SET status = ?, error = ? WHERE id = ?", ("error" if error else "done", error, video_id))
+    conn.commit()
+
+
+def get_fixes(user_id: int) -> list[tuple[str, str]]:
+    return [(r["wrong"], r["right"]) for r in conn.execute("SELECT wrong, right FROM user_fixes WHERE user_id = ?",
+                                                           (user_id,))]
+
+
+def add_fix(user_id: int, wrong: str, right: str):
+    conn.execute("INSERT OR REPLACE INTO user_fixes (user_id, wrong, right) VALUES (?, ?, ?)", (user_id, wrong, right))
+    conn.commit()
+
+
+def query(sql: str, args: tuple = ()) -> list[sqlite3.Row]:
+    return conn.execute(sql, args).fetchall()
