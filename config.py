@@ -60,7 +60,7 @@ FONTS_DIR = BASE_DIR / "fonts"
 PREVIEWS_DIR = BASE_DIR / "previews"
 MUSIC_DIR = BASE_DIR / "music"
 SFX_DIR = BASE_DIR / "sfx"  # звуковые эффекты: whoosh/ и pop/ (tools/get_sfx.py)
-DB_PATH = BASE_DIR / "motionbot.db"
+DB_PATH = Path(os.getenv("DB_PATH") or BASE_DIR / "motionbot.db")  # на сервере — на постоянном диске (/data)
 
 # Лимиты Telegram Bot API
 if LOCAL_API_URL:
