@@ -5,6 +5,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg libgl1 l
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+# модель Whisper (1,6 ГБ) зашита в образ: постоянный диск /data для неё слишком мал
+ARG WHISPER_MODEL=large-v3-turbo
+ENV HF_HOME=/opt/hf
+RUN python -c "from faster_whisper import download_model; download_model('${WHISPER_MODEL}')"
 COPY . .
 ENV PYTHONUNBUFFERED=1
 CMD ["python", "bot.py"]
