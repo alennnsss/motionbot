@@ -2,7 +2,7 @@ import sqlite3
 from datetime import date, datetime, timedelta
 
 import plans
-from config import DB_PATH, LIMITS_ENABLED
+from config import ADMIN_IDS, DB_PATH, LIMITS_ENABLED
 
 conn = sqlite3.connect(DB_PATH, check_same_thread=False)
 conn.row_factory = sqlite3.Row
@@ -50,7 +50,8 @@ conn.executescript(
 # новые колонки в users (для старых баз добавляем, если их нет)
 _cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}
 for _name, _type in [("username", "TEXT"), ("first_name", "TEXT"), ("created", "TEXT"), ("last_seen", "TEXT"),
-                     ("blocked", "INTEGER DEFAULT 0"), ("note", "TEXT")]:
+                     ("blocked", "INTEGER DEFAULT 0"), ("note", "TEXT"),
+                     ("free_used", "INTEGER NOT NULL DEFAULT 0")]:
     if _name not in _cols:
         conn.execute(f"ALTER TABLE users ADD COLUMN {_name} {_type}")
 conn.commit()
@@ -72,45 +73,46 @@ def is_pro(user: sqlite3.Row) -> bool:
     return bool(user["pro_until"]) and datetime.fromisoformat(user["pro_until"]) > datetime.now()
 
 
-def check_quota(user_id: int, duration: float) -> tuple[bool, str, bool]:
-    """Можно ли обработать видео. Возвращает (можно, причина_отказа, списать_кредит)."""
-    if not LIMITS_ENABLED:
-        return True, "", False
+def check_quota(user_id: int, duration: float) -> tuple[bool, str, str]:
+    """Можно ли обработать видео. Возвращает (можно, причина_отказа, что_списать: "" / free / pro / credit)."""
+    if not LIMITS_ENABLED or user_id in ADMIN_IDS:
+        return True, "", ""
     user = get_user(user_id)
-    pro = is_pro(user)
-    daily = plans.PRO_DAILY if pro else plans.FREE_DAILY
-    max_sec = plans.PRO_MAX_SEC if pro else plans.FREE_MAX_SEC
-
     if duration > plans.PRO_MAX_SEC:
-        return False, f"Видео длиннее {plans.PRO_MAX_SEC // 60} минут, такие не обрабатываю.", False
-
-    fits_plan = duration <= max_sec and user["used_today"] < daily
-    if fits_plan:
-        return True, "", False
+        return False, f"Видео длиннее {plans.PRO_MAX_SEC // 60} минут, такие не обрабатываю.", ""
+    if is_pro(user) and user["used_today"] < plans.PRO_DAILY:
+        return True, "", "pro"
+    if user["free_used"] < plans.FREE_VIDEOS and duration <= plans.FREE_MAX_SEC:
+        return True, "", "free"
     if user["credits"] > 0:
-        return True, "", True
+        return True, "", "credit"
 
-    if duration > max_sec:
-        reason = f"На бесплатном тарифе видео до {max_sec} секунд."
+    if is_pro(user):
+        reason = f"Лимит Pro на сегодня исчерпан ({plans.PRO_DAILY} видео)."
+    elif user["free_used"] < plans.FREE_VIDEOS:
+        reason = f"Бесплатное видео — до {plans.FREE_MAX_SEC} секунд."
     else:
-        reason = f"Лимит на сегодня исчерпан ({daily} видео)."
-    return False, reason + " Купить Pro или разовое видео: /plans", False
+        reason = "Бесплатное видео уже использовано."
+    return False, reason + " Купить Pro или разовое видео: /plans", ""
 
 
-def consume(user_id: int, use_credit: bool):
-    if use_credit:
-        conn.execute("UPDATE users SET credits = credits - 1 WHERE user_id = ?", (user_id,))
-    else:
-        conn.execute("UPDATE users SET used_today = used_today + 1 WHERE user_id = ?", (user_id,))
-    conn.commit()
+_CHARGE_SQL = {  # что списать / вернуть за видео
+    "free": ("free_used = free_used + 1", "free_used = MAX(free_used - 1, 0)"),
+    "pro": ("used_today = used_today + 1", "used_today = MAX(used_today - 1, 0)"),
+    "credit": ("credits = credits - 1", "credits = credits + 1"),
+}
 
 
-def refund(user_id: int, use_credit: bool):
-    if use_credit:
-        conn.execute("UPDATE users SET credits = credits + 1 WHERE user_id = ?", (user_id,))
-    else:
-        conn.execute("UPDATE users SET used_today = MAX(used_today - 1, 0) WHERE user_id = ?", (user_id,))
-    conn.commit()
+def consume(user_id: int, charge: str):
+    if charge:
+        conn.execute(f"UPDATE users SET {_CHARGE_SQL[charge][0]} WHERE user_id = ?", (user_id,))
+        conn.commit()
+
+
+def refund(user_id: int, charge: str):
+    if charge:
+        conn.execute(f"UPDATE users SET {_CHARGE_SQL[charge][1]} WHERE user_id = ?", (user_id,))
+        conn.commit()
 
 
 def add_pro_days(user_id: int, days: int):

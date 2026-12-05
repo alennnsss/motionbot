@@ -18,8 +18,8 @@ LOCAL_API_URL = os.getenv("LOCAL_API_URL", "").strip()
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "large-v3-turbo")
 WORKERS = int(os.getenv("WORKERS", "1"))
 
-# Лимиты тарифов (видео в день, длина). false = без ограничений, для теста.
-LIMITS_ENABLED = os.getenv("LIMITS_ENABLED", "false").lower() == "true"
+# Лимиты тарифов (1 бесплатное видео, дальше платно; админам всё бесплатно). false = без ограничений, для теста.
+LIMITS_ENABLED = os.getenv("LIMITS_ENABLED", "true").lower() == "true"
 
 
 def _ffmpeg_full_dir() -> str | None:

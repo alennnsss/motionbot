@@ -63,7 +63,7 @@ class Session:
     awaiting_photos: str = ""  # "user" — ждём фото от клиента, "web" — ждём, что искать
     awaiting_color: bool = False  # ждём свой цвет субтитров (HEX)
     awaiting_text: str = ""  # "hook" / "cta" — ждём свой текст заголовка или финального слайда
-    use_credit: bool = False
+    charge: str = ""  # что списали за видео (db.check_quota), чтобы вернуть при ошибке
     has_result: bool = False  # ролик уже был готов, дальше идут правки
     busy: bool = False
     video_id: int = 0
@@ -309,15 +309,15 @@ async def cmd_start(message: Message):
 @dp.message(Command("me"))
 async def cmd_me(message: Message):
     user = db.get_user(message.from_user.id)
-    if db.is_pro(user):
-        plan = f"Pro до {user['pro_until'].replace('T', ' ')[:16]}"
-        daily = plans.PRO_DAILY
+    if message.from_user.id in ADMIN_IDS:
+        text = "Ты админ: видео без лимитов и бесплатно."
+    elif db.is_pro(user):
+        text = (f"Тариф: Pro до {user['pro_until'].replace('T', ' ')[:16]}\n"
+                f"Сегодня использовано: {user['used_today']} из {plans.PRO_DAILY}")
     else:
-        plan, daily = "Бесплатный", plans.FREE_DAILY
-    await message.answer(
-        f"Тариф: {plan}\nСегодня использовано: {user['used_today']} из {daily}\n"
-        f"Разовых видео: {user['credits']}"
-    )
+        left = max(plans.FREE_VIDEOS - user["free_used"], 0)
+        text = f"Тариф: Бесплатный\nБесплатных видео осталось: {left}"
+    await message.answer(f"{text}\nРазовых видео: {user['credits']}")
 
 
 @dp.message(Command("plans"))
@@ -325,7 +325,7 @@ async def cmd_plans(message: Message):
     rows = [[InlineKeyboardButton(text=f"{p['title']} — {p['stars']} ⭐", callback_data=f"buy:{key}")]
             for key, p in plans.PRODUCTS.items()]
     await message.answer(
-        f"Бесплатно: {plans.FREE_DAILY} видео в день, до {plans.FREE_MAX_SEC} сек.\n"
+        f"Бесплатно: {plans.FREE_VIDEOS} видео до {plans.FREE_MAX_SEC} сек., дальше платно.\n"
         f"Pro: до {plans.PRO_DAILY} видео в день, до {plans.PRO_MAX_SEC // 60} минут.\n\n"
         "Оплата через Telegram Stars:",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
@@ -680,12 +680,12 @@ async def on_go(call: CallbackQuery):
 async def start_job(s: Session):
     """Ставит видео в очередь. Первый монтаж списывает попытку, правки бесплатные."""
     if not s.has_result:
-        ok, reason, use_credit = db.check_quota(s.user_id, s.duration)
+        ok, reason, charge = db.check_quota(s.user_id, s.duration)
         if not ok:
             await bot.send_message(s.chat_id, reason)
             return
-        s.use_credit = use_credit
-        db.consume(s.user_id, use_credit)
+        s.charge = charge
+        db.consume(s.user_id, charge)
     s.options.hotwords = " ".join(dictionary_words(s.user_id))
     for fix in db.get_fixes(s.user_id):  # исправления, которые клиент уже делал раньше («Маша» → «Магжан»)
         if fix not in s.options.replacements:
@@ -1076,7 +1076,7 @@ async def handle_job(s: Session):
         log.exception("Ошибка обработки видео")
         db.finish_video(s.video_id, str(e)[:2000])
         if not s.has_result:
-            db.refund(s.user_id, s.use_credit)
+            db.refund(s.user_id, s.charge)
         await bot.send_message(s.chat_id, "😔 Не получилось обработать видео. Попытка не списана, "
                                           f"попробуй ещё раз.\n\nПричина: {str(e)[:300]}")
     finally:
