@@ -58,13 +58,13 @@ class EditOptions:
     language: str = "auto"
     # настройки субтитров
     sub_color: str = "white"  # ключ из styles.COLORS или свой цвет "#RRGGBB"
-    sub_font: str = "Montserrat"
+    sub_font: str = "Montserrat Medium"
     sub_size: str = "M"
     sub_pos: str = "bottom"
     sub_style: str = "outline"  # outline / box / caps
     sub_words: int = 3
-    sub_anim: str = "pop"  # pop / karaoke / typewriter / fade / none
-    sub_hl_color: str = "yellow"  # цвет подсветки текущего и ключевых слов
+    sub_anim: str = "karaoke"  # pop / karaoke / typewriter / fade / none
+    sub_hl_color: str = "#6E8BFF"  # цвет подсветки текущего и ключевых слов
     sub_keywords: bool = False  # ИИ выделяет ключевые слова цветом и ставит эмодзи
     sub_emotions: bool = True  # ИИ находит эмоциональные слова, они анимируются по эмоции (subs.EMOTIONS)
     replacements: list = field(default_factory=list)  # [(было, стало)] — исправления слов в субтитрах

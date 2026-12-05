@@ -3,6 +3,8 @@
 # (название на кнопке, имя шрифта внутри файла, файл)
 FONTS = [
     ("Montserrat", "MB Montserrat", "Montserrat.ttf"),
+    ("Montserrat Medium", "MB Montserrat Medium", "MontserratMedium.ttf"),
+    ("Montserrat Light", "MB Montserrat Light", "MontserratLight.ttf"),
     ("Roboto", "MB Roboto", "Roboto.ttf"),
     ("Open Sans", "MB Open Sans", "OpenSans.ttf"),
     ("Rubik", "MB Rubik", "Rubik.ttf"),

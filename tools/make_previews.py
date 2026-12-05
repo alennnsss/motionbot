@@ -71,7 +71,7 @@ def styles_preview():
             lines = [words] if opt.sub_words > 1 else [[words[2]]]
             subs.write_ass(Path(tmp, "s.ass"), lines, opt, cell_w, frame_h, {(0, 0): True} if len(lines[0]) > 1 else {})
             png = Path(tmp, f"{key}.png")
-            fonts = os.path.relpath(ROOT / "fonts", tmp)
+            fonts = os.path.relpath(ROOT / "fonts", os.path.realpath(tmp))  # /var — симлинк на /private/var
             subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-f", "lavfi", "-i",
                             f"gradients=s={cell_w}x{frame_h}:c0=0x3a5f7a:c1=0xa08060:d=3", "-ss", "2.5",
                             "-vf", f"subtitles=s.ass:fontsdir={fonts},crop={cell_w}:{cell_h}", "-frames:v", "1", png.name],
@@ -91,7 +91,7 @@ def animations_preview():
     words = [[0.3, 0.75, "Привет,"], [0.8, 1.25, "я"], [1.3, 2.2, "Магжан"]]
     label_font = "MB Montserrat"
     with tempfile.TemporaryDirectory() as tmp:
-        fonts = os.path.relpath(ROOT / "fonts", tmp)
+        fonts = os.path.relpath(ROOT / "fonts", os.path.realpath(tmp))  # /var — симлинк на /private/var
         cells = []
         for i, key in enumerate(keys):
             opt = SimpleNamespace(sub_font="Montserrat", sub_color="white", sub_hl_color="yellow", sub_size="L",
