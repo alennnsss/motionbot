@@ -32,6 +32,9 @@ with tempfile.TemporaryDirectory() as tmp:
     assert dur > 0.5 * src_dur, (dur, src_dur)
     assert list(T.glob("mask_*.mp4")), "маска человека не построилась"
     assert (T / "subs.ass").exists(), "нет субтитров"
+    vol = editor.run([FFMPEG, "-i", str(out), "-af", "volumedetect", "-vn", "-f", "null", "-"]).stderr
+    mean = float(vol.split("mean_volume:")[1].split("dB")[0])
+    assert mean > -35, f"звук слишком тихий или пропал: {mean} dB"
     mb = lambda ru: ru.ru_maxrss / (1 << 20 if sys.platform == "darwin" else 1 << 10)
     print(f"ok: {took:.0f} сек на {src_dur:.0f}-сек ролик, итог {dur:.1f} сек")
     print(f"пик памяти: бот {mb(resource.getrusage(resource.RUSAGE_SELF)):.0f} МБ, "

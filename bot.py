@@ -2,8 +2,11 @@ import asyncio
 import html
 import json
 import logging
+import os
 import re
+import resource
 import shutil
+import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -1059,7 +1062,11 @@ async def handle_job(s: Session):
         src = s.workdir / "input.mp4"
         if not src.exists():
             await bot.download(s.file_id, destination=src)
+        t0 = time.monotonic()
         result, notes = await asyncio.to_thread(editor.process, src, s.workdir, s.options, on_step)
+        mb = lambda who: resource.getrusage(who).ru_maxrss // 1024  # на Linux в КБ
+        log.info("Монтаж за %.0f сек; пик памяти с запуска: бот %d МБ, ffmpeg %d МБ; ядер видно: %s",
+                 time.monotonic() - t0, mb(resource.RUSAGE_SELF), mb(resource.RUSAGE_CHILDREN), os.cpu_count())
 
         size_mb = result.stat().st_size / 1024 / 1024
         if size_mb > MAX_UPLOAD_MB:

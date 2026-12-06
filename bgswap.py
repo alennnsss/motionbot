@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from config import FFMPEG, FFPROBE, MODELS_DIR
+from config import FFMPEG, CPU_THREADS, FFPROBE, MODELS_DIR
 
 log = logging.getLogger("motionbot.bgswap")
 MODEL = MODELS_DIR / "selfie_segmenter.tflite"
@@ -42,11 +42,11 @@ def person_mask(src: Path, dst: Path, fit: tuple[int, int], start: float = 0, le
     ))
 
     window = ["-ss", f"{start:.3f}", "-t", f"{length:.3f}"] if length else []
-    reader = subprocess.Popen([FFMPEG, "-loglevel", "error", *window, "-i", str(src), "-vf", f"scale={fw}:{fh}",
+    reader = subprocess.Popen([FFMPEG, "-loglevel", "error", "-threads", CPU_THREADS, *window, "-i", str(src), "-vf", f"scale={fw}:{fh}",
                                "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
     writer = subprocess.Popen([FFMPEG, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "gray",
                                "-s", f"{fw}x{fh}", "-r", fps_str, "-i", "-", "-c:v", "libx264", "-preset", "veryfast",
-                               "-crf", "18", "-pix_fmt", "yuv420p", str(dst)], stdin=subprocess.PIPE)
+                               "-threads", CPU_THREADS, "-crf", "18", "-pix_fmt", "yuv420p", str(dst)], stdin=subprocess.PIPE)
     frame_bytes = fw * fh * 3
     i = 0
     prev_mask = None

@@ -17,6 +17,8 @@ LOCAL_API_URL = os.getenv("LOCAL_API_URL", "").strip()
 # small / medium / large-v3-turbo / large-v3. Чем больше, тем точнее (особенно казахский), но медленнее.
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "large-v3-turbo")
 WORKERS = int(os.getenv("WORKERS", "1"))
+# потоки ffmpeg и Whisper: на сервере 2 vCPU, а контейнер видит все ядра машины — лишние потоки только съедают память
+CPU_THREADS = os.getenv("CPU_THREADS", "2")
 
 # Лимиты тарифов (1 бесплатное видео, дальше платно; админам всё бесплатно). false = без ограничений, для теста.
 LIMITS_ENABLED = os.getenv("LIMITS_ENABLED", "true").lower() == "true"

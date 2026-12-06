@@ -16,7 +16,7 @@ import photos as photo_search
 import styles
 import subs
 import terms
-from config import BASE_DIR, FFMPEG, FFPROBE, FONTS_DIR, MUSIC_DIR, SFX_DIR, WHISPER_MODEL
+from config import BASE_DIR, FFMPEG, CPU_THREADS, FFPROBE, FONTS_DIR, MUSIC_DIR, SFX_DIR, WHISPER_MODEL
 
 log = logging.getLogger("motionbot.editor")
 
@@ -105,6 +105,10 @@ class EditOptions:
 
 
 def run(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
+    if cmd[0] == FFMPEG:  # потоки ограничены у каждого входа, у фильтров и у выхода (последний аргумент — выходной файл)
+        th = ["-threads", CPU_THREADS]
+        cmd = [FFMPEG, "-filter_complex_threads", CPU_THREADS,
+               *[y for x in cmd[1:-1] for y in ((*th, x) if x == "-i" else (x,))], *th, cmd[-1]]
     result = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode != 0:
         raise RuntimeError(f"ffmpeg ошибка:\n{result.stderr[-1500:]}")
@@ -179,7 +183,7 @@ def transcribe(path: Path, language: str, hotwords: str = "") -> list[list]:
     from faster_whisper import WhisperModel  # импорт тут, чтобы бот стартовал быстро
 
     # модель не держим между задачами: на сервере 1 ГБ, а дальше по монтажу память нужна вырезке и ffmpeg
-    model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+    model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8", cpu_threads=int(CPU_THREADS))
 
     lang = None if language == "auto" else language
     audio = load_audio(path)
@@ -935,10 +939,14 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
                 labels.append(f"[y{i}_{n}]")
         af += f";[amain]{''.join(labels)}amix=inputs={len(labels) + 1}:duration=first:normalize=0[aout]"
 
-    graph = vf + ";" + af
+    # звук — отдельным проходом: в общем графе его цепочка (loudnorm смотрит на секунды вперёд) заставляла ffmpeg
+    # копить несжатые кадры видео, рендер съедал больше 1 ГБ
+    mix = workdir / "mix.wav"
+    run([FFMPEG, "-y", *inputs, "-filter_complex", af, "-map", "[aout]", "-t", f"{length:.3f}",
+         "-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2", mix.name], cwd=workdir)
     out = workdir / "result.mp4"
     main_out = workdir / ("main.mp4" if opt.cta else "result.mp4")
-    cmd = [FFMPEG, "-y", *inputs, "-filter_complex", graph, "-map", "[v]", "-map", "[aout]",
+    cmd = [FFMPEG, "-y", *inputs, "-i", mix.name, "-filter_complex", vf, "-map", "[v]", "-map", f"{inputs.count('-i')}:a",
            "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
            "-t", f"{length:.3f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-r", "30",
            "-movflags", "+faststart", main_out.name]
