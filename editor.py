@@ -1,5 +1,6 @@
 """Монтаж видео: ffmpeg + faster-whisper. Все функции синхронные, бот вызывает их в отдельном потоке."""
 
+import base64
 import functools
 import hashlib
 import json
@@ -527,7 +528,23 @@ def photo_check(query: str):
     return check
 
 
-def ai_plan(workdir: Path, opt: EditOptions, words, start: float, end: float, use_ai: bool, on_step, notes: list):
+def plan_frames(base: Path, sents: list[dict], workdir: Path, n: int = 8) -> list[tuple[int, str]]:
+    """Кадры из середины фраз (не больше n, равномерно) для плана ИИ: маленькие jpg — ИИ хватает, токенов мало."""
+    picked = sents if len(sents) <= n else [sents[round(k * (len(sents) - 1) / (n - 1))] for k in range(n)]
+    out = []
+    for s in picked:
+        jpg = workdir / f"plan_frame_{s['i']}.jpg"
+        try:
+            run([FFMPEG, "-y", "-ss", f"{(s['start'] + s['end']) / 2:.2f}", "-i", str(base), "-frames:v", "1",
+                 "-vf", "scale='if(gt(iw,ih),512,-2)':'if(gt(iw,ih),-2,512)'", "-q:v", "5", str(jpg)])
+            out.append((s["i"], base64.b64encode(jpg.read_bytes()).decode()))
+        except Exception as e:  # без кадра план всё равно будет, только по тексту
+            log.warning("Кадр для плана ИИ не достался: %s", e)
+    return out
+
+
+def ai_plan(workdir: Path, opt: EditOptions, words, start: float, end: float, use_ai: bool, on_step, notes: list,
+            base: Path | None = None):
     """План ИИ → перебивки [(файл, раскладка, начало, конец)] и карточки [(начало, конец, текст)], время от начала куска."""
     if not opt.ai_plan:
         return [], []
@@ -539,7 +556,9 @@ def ai_plan(workdir: Path, opt: EditOptions, words, start: float, end: float, us
         return [], []
     sents = [s for s in ai.sentences(words) if start <= s["start"] < end]
     on_step("🤖 ИИ планирует монтаж...")
-    plan = ai_cached(workdir, "plan", json.dumps(sents, ensure_ascii=False), lambda: ai.edit_plan(sents), {})
+    frames = plan_frames(base, sents, workdir) if base else []
+    plan = ai_cached(workdir, "plan", json.dumps(sents, ensure_ascii=False),
+                     lambda: ai.edit_plan(sents, frames), {})
     by_id, length = {s["i"]: s for s in sents}, end - start
     def find(query: str) -> list[Path]:
         key = int(hashlib.md5(query.encode()).hexdigest()[:7], 16)  # одно и то же фото при правках, без повторной загрузки
@@ -714,7 +733,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
                 hook_text = " ".join(clean_text(text, opt.replacements).split()[:6])
         if hook_text:
             notes.append(f"🪝 Заголовок: {hook_text}")
-    plan_media, cards = ai_plan(workdir, opt, words, start, end, use_ai, on_step, notes)
+    plan_media, cards = ai_plan(workdir, opt, words, start, end, use_ai, on_step, notes, base)
     use_ass = bool(lines or hook_text or cards)
     if use_ass:
         if not has_subtitles_filter():

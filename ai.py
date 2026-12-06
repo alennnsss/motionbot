@@ -302,18 +302,26 @@ PLAN_SYSTEM = (
     "- query — 2-4 слова на английском для фотостока: конкретный предмет из фразы, а не абстракция и не настроение "
     "(\"panoramic window\", а не \"large floor to ceiling windows morning view\");\n"
     "- карточка — только для числа, даты, цены, термина или перевода, до 5 слов, на языке ролика, редко (1-3 на ролик);\n"
-    "- не выдумывай фактов, которых нет во фразе.\n"
+    "- не выдумывай фактов, которых нет во фразе;\n"
+    "- если приложены кадры ролика (подписаны номерами фраз), смотри, что в кадре: не закрывай перебивкой момент, "
+    "где на экране уже показывают важное (товар, экран, документ, жест); \"top\" не ставь, если голова человека "
+    "в верхней трети кадра — она уйдёт под картинку, бери \"full\"; query подбирай под обстановку ролика "
+    "(офис, улица, класс), а не в отрыве от неё.\n"
     "Ответь JSON: {\"broll\": [{\"phrase\": номер, \"layout\": \"full\"|\"top\", \"query\": \"...\"}], "
     "\"cards\": [{\"phrase\": номер, \"text\": \"...\"}]}."
 )
 
 
-def edit_plan(sents: list[dict]) -> dict:
-    """Перебивки и карточки по фразам. Возвращает {"broll": [[номер, layout, запрос]], "cards": [[номер, текст]]}."""
+def edit_plan(sents: list[dict], frames: list[tuple[int, str]] | None = None) -> dict:
+    """Перебивки и карточки по фразам. Возвращает {"broll": [[номер, layout, запрос]], "cards": [[номер, текст]]}.
+    frames: [(номер фразы, jpg в base64)] — кадры ролика, чтобы ИИ видел, что в кадре и где лицо."""
     if not sents:
         return {"broll": [], "cards": []}
     short = [{"i": s["i"], "t": f'{s["start"]:.0f}-{s["end"]:.0f}', "text": s["text"]} for s in sents]
-    data = ask_json(PLAN_SYSTEM, json.dumps(short, ensure_ascii=False)[:7000], examples=plan_examples())
+    user = json.dumps(short, ensure_ascii=False)[:7000]
+    if frames:
+        user += "\nКадры ролика по порядку — к фразам " + ", ".join(str(i) for i, _ in frames)
+    data = ask_json(PLAN_SYSTEM, user, examples=plan_examples(), images=[b for _, b in frames or []] or None)
     return clean_plan(data, sents)
 
 

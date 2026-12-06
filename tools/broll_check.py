@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # план ИИ без Ollama и интернета: подменяем речь, ответ ИИ и поиск фото
     editor._cached_words = lambda *a: [[0.2, 0.6, " Дом"], [0.7, 1.4, " в горах."], [2.0, 2.6, " С 1947"], [2.7, 3.5, " года."]]
     editor.ai.available = lambda: True
-    editor.ai.edit_plan = lambda sents: {"broll": [[0, "full", "house"]], "cards": [[1, "с 1947 года"]]}
+    editor.ai.edit_plan = lambda sents, frames=None: frames and {"broll": [[0, "full", "house"]], "cards": [[1, "с 1947 года"]]}
     editor.photo_search.search_photos = lambda q, n, dest, k, check=None: [T / "tall.jpg"]
     wd = T / "plan"
     wd.mkdir()
