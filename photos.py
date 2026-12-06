@@ -98,6 +98,8 @@ def search_photos(query: str, n: int, dest: Path, start_index: int = 0, check=No
                 to_jpg(raw, out)
             except Exception as e:
                 log.warning("Не скачалось фото %s: %s", url, e)
+                if getattr(e, "code", None) == 429:  # сайт просит подождать — остальные его ссылки тоже не скачаются
+                    break
                 continue
             finally:
                 raw.unlink(missing_ok=True)

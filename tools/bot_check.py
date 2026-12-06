@@ -78,6 +78,26 @@ with tempfile.TemporaryDirectory() as tmp:
     assert len(got) == 1 and photos.Image.open(got[0]).convert("RGB").getpixel((5, 5))[2] > 150, got
     assert len(seen) == 2, seen  # серую отбросили, синюю взяли из следующего источника
     assert photos.search_photos("x", 1, T / "out2", 8, check=lambda p: False) == []  # ничего не подошло — без фото
+
+    # сайт ответил 429 «слишком много запросов» — его остальные ссылки не трогаем, сразу следующий источник
+    real_urlopen, busy = photos.urllib.request.urlopen, []
+
+    def urlopen(req, timeout=0):
+        if "busy" in req.full_url:
+            busy.append(req.full_url)
+            raise photos.urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
+        return real_urlopen(req, timeout=timeout)
+    photos.urllib.request.urlopen = urlopen
+    photos._openverse = lambda q, n: ["https://busy.example/1.jpg", "https://busy.example/2.jpg", (T / "road.jpg").as_uri()]
+    got = photos.search_photos("x", 1, T / "out3", 9)
+    photos.urllib.request.urlopen = real_urlopen
+    assert len(busy) == 1 and got and photos.Image.open(got[0]).convert("RGB").getpixel((5, 5))[2] > 150, (busy, got)
+
+import time  # noqa: E402
+
+import editor  # noqa: E402
+# поиск фото идёт параллельно, но порядок результатов — как у запросов
+assert editor.parallel(lambda x: (time.sleep(0.1 * (3 - x)), x)[1], range(3)) == [0, 1, 2]
 print("ok: импорт, меню, правки, проверка ответов ИИ, образцы плана, поиск фото с проверкой")
 
 sys.exit(subprocess.call([sys.executable, str(ROOT / "tools" / "broll_check.py")]))

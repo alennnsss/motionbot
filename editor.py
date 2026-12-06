@@ -8,6 +8,7 @@ import os
 import random
 import re
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -366,8 +367,10 @@ def auto_photos(base: Path, workdir: Path, opt: EditOptions, on_step, notes: lis
     except Exception as e:
         log.warning("ИИ не смог подобрать фото: %s", e)
         return
-    for i, (query, word) in enumerate(ideas):
-        for path in photo_search.search_photos(query, 1, workdir / "photos", 100 + i, check=photo_check(query)):
+    found = parallel(lambda i: photo_search.search_photos(ideas[i][0], 1, workdir / "photos", 100 + i,
+                                                          check=photo_check(ideas[i][0])), range(len(ideas)))
+    for (query, word), paths in zip(ideas, found):
+        for path in paths:
             opt.photo_files.append([str(path), word])
 
 
@@ -507,6 +510,12 @@ def zoom_expr(lines: list[list], length: float) -> str | None:
     return f"(1+{'+'.join(parts)})" if parts else None
 
 
+def parallel(fn, items) -> list:
+    """Поиск фото — это ожидание сети и ИИ, а не работа процессора: запросы идут одновременно, порядок сохраняется."""
+    with ThreadPoolExecutor(4) as pool:
+        return list(pool.map(fn, items))
+
+
 def photo_check(query: str):
     """Проверка фото моделью, которая видит. Ошибка проверки — не повод терять фото: берём без проверки."""
     def check(path: Path):
@@ -532,13 +541,16 @@ def ai_plan(workdir: Path, opt: EditOptions, words, start: float, end: float, us
     on_step("🤖 ИИ планирует монтаж...")
     plan = ai_cached(workdir, "plan", json.dumps(sents, ensure_ascii=False), lambda: ai.edit_plan(sents), {})
     by_id, length = {s["i"]: s for s in sents}, end - start
-    media = []
-    for i, layout, query in plan.get("broll", []):
-        s = by_id[i]
+    def find(query: str) -> list[Path]:
         key = int(hashlib.md5(query.encode()).hexdigest()[:7], 16)  # одно и то же фото при правках, без повторной загрузки
         cached = workdir / "plan" / f"web_{key}_0.jpg"
-        found = [cached] if cached.exists() else photo_search.search_photos(query, 1, workdir / "plan", key,
-                                                                            check=photo_check(query))
+        return [cached] if cached.exists() else photo_search.search_photos(query, 1, workdir / "plan", key,
+                                                                           check=photo_check(query))
+
+    media = []
+    broll = plan.get("broll", [])
+    for (i, layout, query), found in zip(broll, parallel(lambda b: find(b[2]), broll)):
+        s = by_id[i]
         if found:
             a = max(s["start"] - start, 0)
             media.append((found[0], layout, a, min(a + 3.0, length)))
