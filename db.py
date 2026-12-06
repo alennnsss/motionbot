@@ -54,6 +54,10 @@ for _name, _type in [("username", "TEXT"), ("first_name", "TEXT"), ("created", "
                      ("free_used", "INTEGER NOT NULL DEFAULT 0")]:
     if _name not in _cols:
         conn.execute(f"ALTER TABLE users ADD COLUMN {_name} {_type}")
+_cols = {r["name"] for r in conn.execute("PRAGMA table_info(videos)")}
+for _name, _type in [("chat_id", "INTEGER"), ("charge", "TEXT DEFAULT ''")]:  # чтобы после перезапуска вернуть попытку
+    if _name not in _cols:
+        conn.execute(f"ALTER TABLE videos ADD COLUMN {_name} {_type}")
 conn.commit()
 
 
@@ -183,11 +187,22 @@ def set_note(user_id: int, note: str):
     conn.commit()
 
 
-def add_video(user_id: int, duration: float, options: str, is_edit: bool) -> int:
-    cur = conn.execute("INSERT INTO videos (user_id, created, duration, options, status, is_edit) "
-                       "VALUES (?, ?, ?, ?, 'queued', ?)", (user_id, now(), duration, options, int(is_edit)))
+def add_video(user_id: int, duration: float, options: str, is_edit: bool, chat_id: int = 0, charge: str = "") -> int:
+    cur = conn.execute("INSERT INTO videos (user_id, created, duration, options, status, is_edit, chat_id, charge) "
+                       "VALUES (?, ?, ?, ?, 'queued', ?, ?, ?)",
+                       (user_id, now(), duration, options, int(is_edit), chat_id, charge))
     conn.commit()
     return cur.lastrowid
+
+
+def take_interrupted() -> list[sqlite3.Row]:
+    """Видео, которые стояли в очереди или монтировались, когда бот перезапустился (их уже не доделать):
+    помечает ошибкой и отдаёт недавние, чтобы предупредить людей и вернуть попытку."""
+    since = (datetime.now() - timedelta(hours=6)).isoformat(timespec="seconds")
+    rows = conn.execute("SELECT * FROM videos WHERE status = 'queued' AND created >= ?", (since,)).fetchall()
+    conn.execute("UPDATE videos SET status = 'error', error = 'прервано: бот перезапустился' WHERE status = 'queued'")
+    conn.commit()
+    return rows
 
 
 def finish_video(video_id: int, error: str | None = None):

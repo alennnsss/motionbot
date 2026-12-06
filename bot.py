@@ -693,7 +693,8 @@ async def start_job(s: Session):
     for fix in db.get_fixes(s.user_id):  # исправления, которые клиент уже делал раньше («Маша» → «Магжан»)
         if fix not in s.options.replacements:
             s.options.replacements.append(fix)
-    s.video_id = db.add_video(s.user_id, s.duration, json.dumps(asdict(s.options), ensure_ascii=False), s.has_result)
+    s.video_id = db.add_video(s.user_id, s.duration, json.dumps(asdict(s.options), ensure_ascii=False), s.has_result,
+                              s.chat_id, s.charge if not s.has_result else "")
     s.busy = True
     await queue.put(s)
     await bot.send_message(s.chat_id, f"⏳ Видео в очереди (место: {queue.qsize()}). Пришлю, когда будет готово.")
@@ -1090,6 +1091,18 @@ async def handle_job(s: Session):
         s.busy = False
 
 
+async def notify_interrupted():
+    """Бот перезапустился посреди монтажа (обновление или нехватка памяти): видео уже не доделать — возвращаем
+    попытку и просим прислать заново, а не оставляем человека смотреть на «Монтирую...» вечно."""
+    for v in db.take_interrupted():
+        db.refund(v["user_id"], v["charge"] or "")
+        try:
+            await bot.send_message(v["chat_id"] or v["user_id"], "😔 Монтаж прервался: бот перезапускался. "
+                                   "Попытка не списана — пришли видео ещё раз, пожалуйста.")
+        except Exception as e:
+            log.warning("Не предупредил user=%s о прерванном монтаже: %s", v["user_id"], e)
+
+
 async def worker():
     while True:
         s = await queue.get()
@@ -1108,6 +1121,7 @@ async def main():
     log.info("Треков в папке music: %d", len(editor.music_tracks()))
     shutil.rmtree(WORK_DIR, ignore_errors=True)  # старые временные файлы после прошлого запуска
     WORK_DIR.mkdir(exist_ok=True)
+    await notify_interrupted()
     for _ in range(WORKERS):
         asyncio.create_task(worker())
     if ADMIN_PASSWORD:
