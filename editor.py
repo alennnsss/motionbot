@@ -770,7 +770,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
             [(m[2], m[3]) for m in media if m[1] == "behind"]
     mask_idx = None
     if matte:
-        key = hashlib.md5(json.dumps([str(base), fit, start, length]).encode()).hexdigest()[:8]
+        key = hashlib.md5(json.dumps([str(base), fit, start, length, matte]).encode()).hexdigest()[:8]
         mask = workdir / f"mask_{key}.mp4"
         if not mask.exists():
             try:
@@ -783,7 +783,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
                 notes.append("🧍 Карточки могут закрывать лицо: нет библиотеки mediapipe")
             else:
                 on_step("🧍 Вырезаю человека из кадра...")
-                bgswap.person_mask(base, mask, fit, start, length, on_step)
+                bgswap.person_mask(base, mask, fit, start, length, on_step, matte)
         if mask:
             inputs += ["-i", str(mask.resolve())]  # уже вырезан нужный кусок
             mask_idx, n_inputs = n_inputs, n_inputs + 1

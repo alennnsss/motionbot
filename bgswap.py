@@ -22,10 +22,12 @@ def _fps(path: Path) -> str:
     return rate if rate != "0/0" else "30/1"
 
 
-def person_mask(src: Path, dst: Path, fit: tuple[int, int], start: float = 0, length: float = 0, on_progress=None):
+def person_mask(src: Path, dst: Path, fit: tuple[int, int], start: float = 0, length: float = 0, on_progress=None,
+                only: list[tuple[float, float]] | None = None):
     """Видео-маска: белое — человек, чёрное — всё остальное. Только кусок [start, start+length].
     Считается в малом размере (модель всё равно видит 256x256), до fit её растягивает ffmpeg в editor:
-    в полном размере кадра вырезка шла минутами и упиралась в лимит памяти (контейнер убивало)."""
+    в полном размере кадра вырезка шла минутами и упиралась в лимит памяти (контейнер убивало).
+    only — отрезки [(a, b)] от start, где маска нужна; в остальное время кадр чёрный, нейросеть не работает."""
     import mediapipe as mp
     from mediapipe.tasks.python import BaseOptions, vision
 
@@ -34,6 +36,8 @@ def person_mask(src: Path, dst: Path, fit: tuple[int, int], start: float = 0, le
     fps_str = _fps(src)
     num, den = (int(x) for x in fps_str.split("/"))
     fps = num / den if den else 30.0
+    if fps > 30:  # итоговый ролик 30 кадров/с: считать 50-60 кадров в секунду незачем
+        fps_str, fps = "30", 30.0
 
     segmenter = vision.ImageSegmenter.create_from_options(vision.ImageSegmenterOptions(
         base_options=BaseOptions(model_asset_path=str(MODEL)),
@@ -42,7 +46,7 @@ def person_mask(src: Path, dst: Path, fit: tuple[int, int], start: float = 0, le
     ))
 
     window = ["-ss", f"{start:.3f}", "-t", f"{length:.3f}"] if length else []
-    reader = subprocess.Popen([FFMPEG, "-loglevel", "error", "-threads", CPU_THREADS, *window, "-i", str(src), "-vf", f"scale={fw}:{fh}",
+    reader = subprocess.Popen([FFMPEG, "-loglevel", "error", "-threads", CPU_THREADS, *window, "-i", str(src), "-vf", f"fps={fps_str},scale={fw}:{fh}",
                                "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
     writer = subprocess.Popen([FFMPEG, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "gray",
                                "-s", f"{fw}x{fh}", "-r", fps_str, "-i", "-", "-c:v", "libx264", "-preset", "veryfast",
@@ -55,8 +59,13 @@ def person_mask(src: Path, dst: Path, fit: tuple[int, int], start: float = 0, le
             buf = reader.stdout.read(frame_bytes)
             if len(buf) < frame_bytes:
                 break
-            frame = np.frombuffer(buf, np.uint8).reshape(fh, fw, 3)
             t = i / fps
+            if only and not any(a - 0.3 <= t <= b + 0.3 for a, b in only):
+                writer.stdin.write(bytes(fw * fh))  # человек тут не нужен — чёрный кадр
+                prev_mask = None
+                i += 1
+                continue
+            frame = np.frombuffer(buf, np.uint8).reshape(fh, fw, 3)
             result = segmenter.segment_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=frame),
                                                  int(t * 1000))
             mask = result.confidence_masks[0].numpy_view().reshape(fh, fw)
