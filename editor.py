@@ -162,9 +162,6 @@ def cut_segments(src: Path, dst: Path, segments: list[tuple[float, float]]):
 
 # ---------- 2. Субтитры ----------
 
-_whisper = None
-
-
 def load_audio(path: Path):
     """Достаём звук через ffmpeg (16 кГц, моно) сами, а не через PyAV:
     у новых версий PyAV faster-whisper падает с ошибкой про metadata_errors."""
@@ -179,21 +176,20 @@ def load_audio(path: Path):
 
 def transcribe(path: Path, language: str, hotwords: str = "") -> list[list]:
     """Распознаёт речь. Возвращает слова: [[начало, конец, "слово"], ...]"""
-    global _whisper
     from faster_whisper import WhisperModel  # импорт тут, чтобы бот стартовал быстро
 
-    if _whisper is None:
-        _whisper = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+    # модель не держим между задачами: на сервере 1 ГБ, а дальше по монтажу память нужна вырезке и ffmpeg
+    model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
 
     lang = None if language == "auto" else language
     audio = load_audio(path)
     extra = {"hotwords": hotwords} if hotwords else {}  # подсказки: имена и слова, которые Whisper путает
-    segments, info = _whisper.transcribe(audio, language=lang, word_timestamps=True, vad_filter=True, beam_size=5, **extra)
+    segments, info = model.transcribe(audio, language=lang, word_timestamps=True, vad_filter=True, beam_size=5, **extra)
     words = [w for seg in segments for w in (seg.words or [])]
     if not words:
         # на тихой записи фильтр тишины (VAD) может выкинуть всю речь, пробуем без него
         log.info("Whisper: с VAD слов нет, пробую без VAD")
-        segments, info = _whisper.transcribe(audio, language=lang, word_timestamps=True, vad_filter=False,
+        segments, info = model.transcribe(audio, language=lang, word_timestamps=True, vad_filter=False,
                                              beam_size=5, **extra)
         words = [w for seg in segments for w in (seg.words or [])]
     log.info("Whisper: язык=%s (%.0f%%), слов=%d, текст: %s", info.language, info.language_probability * 100,

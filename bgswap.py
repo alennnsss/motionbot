@@ -11,6 +11,7 @@ from config import FFMPEG, FFPROBE, MODELS_DIR
 
 log = logging.getLogger("motionbot.bgswap")
 MODEL = MODELS_DIR / "selfie_segmenter.tflite"
+MASK_SIDE = 512  # длинная сторона маски в пикселях
 
 
 def _fps(path: Path) -> str:
@@ -22,11 +23,14 @@ def _fps(path: Path) -> str:
 
 
 def person_mask(src: Path, dst: Path, fit: tuple[int, int], start: float = 0, length: float = 0, on_progress=None):
-    """Видео-маска размером fit: белое — человек, чёрное — всё остальное. Только кусок [start, start+length]."""
+    """Видео-маска: белое — человек, чёрное — всё остальное. Только кусок [start, start+length].
+    Считается в малом размере (модель всё равно видит 256x256), до fit её растягивает ffmpeg в editor:
+    в полном размере кадра вырезка шла минутами и упиралась в лимит памяти (контейнер убивало)."""
     import mediapipe as mp
     from mediapipe.tasks.python import BaseOptions, vision
 
-    fw, fh = fit
+    k = min(1.0, MASK_SIDE / max(fit))
+    fw, fh = max(int(fit[0] * k) // 2 * 2, 2), max(int(fit[1] * k) // 2 * 2, 2)
     fps_str = _fps(src)
     num, den = (int(x) for x in fps_str.split("/"))
     fps = num / den if den else 30.0
