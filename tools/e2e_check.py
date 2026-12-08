@@ -1,5 +1,5 @@
 """Полный монтаж реального ролика без Telegram и без ИИ: паузы, Whisper, субтитры, фото за человеком (маска),
-карточки, музыка, звуки. Печатает время и пик памяти — на сервере лимит 1 ГБ.
+карточки, музыка, звуки. Печатает время и пик памяти — на сервере лимит 8 ГБ.
 Запуск: venv/bin/python tools/e2e_check.py путь/к/видео.mp4"""
 
 import resource
@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory() as tmp:
     mb = lambda ru: ru.ru_maxrss / (1 << 20 if sys.platform == "darwin" else 1 << 10)
     print(f"ok: {took:.0f} сек на {src_dur:.0f}-сек ролик, итог {dur:.1f} сек")
     print(f"пик памяти: бот {mb(resource.getrusage(resource.RUSAGE_SELF)):.0f} МБ, "
-          f"самый тяжёлый ffmpeg {mb(resource.getrusage(resource.RUSAGE_CHILDREN)):.0f} МБ")
+          f"самый тяжёлый Whisper/ffmpeg {mb(resource.getrusage(resource.RUSAGE_CHILDREN)):.0f} МБ")
     for s in steps:
         print("  ", *s)
     print("заметки:", notes)

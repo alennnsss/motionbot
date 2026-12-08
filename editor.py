@@ -9,6 +9,7 @@ import os
 import random
 import re
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -199,7 +200,6 @@ def transcribe(path: Path, language: str, hotwords: str = "") -> list[list]:
     """Распознаёт речь. Возвращает слова: [[начало, конец, "слово"], ...]"""
     from faster_whisper import WhisperModel  # импорт тут, чтобы бот стартовал быстро
 
-    # модель не держим между задачами: на сервере 1 ГБ, а дальше по монтажу память нужна вырезке и ffmpeg
     model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8", cpu_threads=int(CPU_THREADS))
 
     lang = None if language == "auto" else language
@@ -342,9 +342,11 @@ def _cached_words(base: Path, workdir: Path, opt: EditOptions, on_step) -> list:
     if cache.exists():
         return json.loads(cache.read_text(encoding="utf-8"))
     on_step("💬 Распознаю речь...")
-    words = transcribe(base, opt.language, opt.hotwords)
-    cache.write_text(json.dumps(words, ensure_ascii=False), encoding="utf-8")
-    return words
+    # отдельный процесс: после него вся память Whisper возвращается серверу, а если её не хватит — упадёт он, а не бот
+    code = subprocess.run([sys.executable, __file__, str(base), opt.language, opt.hotwords, str(cache)]).returncode
+    if code != 0:
+        raise RuntimeError(f"не получилось распознать речь (код {code})")  # подробности уже в логе
+    return json.loads(cache.read_text(encoding="utf-8"))
 
 
 def smart_clip(base: Path, workdir: Path, opt: EditOptions, on_step, notes: list):
@@ -1180,3 +1182,9 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         notes.append("🎬 Финальный слайд")
     log.info("Готово: %s, отчёт: %s", out, notes)
     return out, notes
+
+
+if __name__ == "__main__":  # распознавание речи отдельным процессом, запускает _cached_words
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    _src, _language, _hotwords, _out = sys.argv[1:]
+    Path(_out).write_text(json.dumps(transcribe(Path(_src), _language, _hotwords), ensure_ascii=False), encoding="utf-8")

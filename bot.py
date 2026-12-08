@@ -1379,7 +1379,7 @@ async def handle_job(s: Session):
         t0 = time.monotonic()
         result, notes = await asyncio.to_thread(editor.process, src, s.workdir, s.options, on_step)
         mb = lambda who: resource.getrusage(who).ru_maxrss // 1024  # на Linux в КБ
-        log.info("Монтаж за %.0f сек; пик памяти с запуска: бот %d МБ, ffmpeg %d МБ; ядер видно: %s",
+        log.info("Монтаж за %.0f сек; пик памяти с запуска: бот %d МБ, Whisper/ffmpeg %d МБ; ядер видно: %s",
                  time.monotonic() - t0, mb(resource.RUSAGE_SELF), mb(resource.RUSAGE_CHILDREN), os.cpu_count())
 
         if result.stat().st_size > MAX_UPLOAD_MB * 1024 * 1024:
