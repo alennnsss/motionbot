@@ -9,6 +9,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 ARG WHISPER_MODEL=large-v3-turbo
 ENV HF_HOME=/opt/hf
 RUN python -c "from faster_whisper import download_model; download_model('${WHISPER_MODEL}')"
+# голоса диктора для «Видео с нуля» (около 240 МБ)
+RUN mkdir voices && python -m piper_tts.download_voices --download-dir voices ru_RU-denis-medium ru_RU-dmitri-medium kk_KZ-issai-high
 COPY . .
+# голос не заработал — сборка падает, старая версия бота продолжает работать
+RUN python tools/voice_check.py
 ENV PYTHONUNBUFFERED=1
 CMD ["python", "bot.py"]

@@ -336,14 +336,19 @@ def _cached_cut(src: Path, workdir: Path, duration: float, notes: list) -> Path:
     return cut if cut.exists() else src
 
 
+def words_cache(base: Path, workdir: Path, opt: EditOptions, hot: str) -> Path:
+    return workdir / f"words_{base.stem}_{hashlib.md5(f'{WHISPER_MODEL}|{opt.language}|{hot}'.encode()).hexdigest()[:8]}.json"
+
+
 def _cached_words(base: Path, workdir: Path, opt: EditOptions, on_step) -> list:
-    key = hashlib.md5(f"{WHISPER_MODEL}|{opt.language}|{opt.hotwords}".encode()).hexdigest()[:8]
-    cache = workdir / f"words_{base.stem}_{key}.json"
+    # от подсказок Whisper иногда теряет точки и зацикливается («Жан Жан Жан»): если есть ИИ, имена по словарю правит он (ai_fixes)
+    hot = "" if ai.available() or words_cache(base, workdir, opt, "").exists() else opt.hotwords
+    cache = words_cache(base, workdir, opt, hot)
     if cache.exists():
         return json.loads(cache.read_text(encoding="utf-8"))
     on_step("💬 Распознаю речь...")
     # отдельный процесс: после него вся память Whisper возвращается серверу, а если её не хватит — упадёт он, а не бот
-    code = subprocess.run([sys.executable, __file__, str(base), opt.language, opt.hotwords, str(cache)]).returncode
+    code = subprocess.run([sys.executable, __file__, str(base), opt.language, hot, str(cache)]).returncode
     if code != 0:
         raise RuntimeError(f"не получилось распознать речь (код {code})")  # подробности уже в логе
     return json.loads(cache.read_text(encoding="utf-8"))

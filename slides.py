@@ -56,9 +56,9 @@ def clean(data) -> dict | None:
     return result if any(e["type"] == "text" for e in result["elements"]) else None
 
 
-def _fit_text(d: ImageDraw.ImageDraw, text: str, file: str, w: int, h: int) -> tuple[str, ImageFont.FreeTypeFont]:
-    """Самый крупный размер, при котором текст с переносами по словам влезает в рамку."""
-    size = max(h, 12)
+def _fit_text(d: ImageDraw.ImageDraw, text: str, file: str, w: int, h: int, largest: int = 10_000) -> tuple[str, ImageFont.FreeTypeFont]:
+    """Самый крупный размер, при котором текст с переносами по словам влезает в рамку, но не крупнее largest."""
+    size = max(min(h, largest), 12)
     while True:
         font = ImageFont.truetype(str(FONTS_DIR / file), size)
         lines = [""]

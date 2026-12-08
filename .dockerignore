@@ -7,3 +7,4 @@ cache/
 *.db
 .git/
 previews/music/
+voices/

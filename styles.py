@@ -49,6 +49,8 @@ def to_hex(value: str) -> str:
     v = value.strip().lstrip("#")
     if len(v) == 3:
         v = "".join(c * 2 for c in v)
+    if len(v) < 6:
+        raise ValueError(f"не цвет: {value}")
     int(v, 16)  # ошибка, если это не цвет
     return "#" + v.upper()[:6]
 

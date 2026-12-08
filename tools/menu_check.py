@@ -65,7 +65,7 @@ async def main():
 
     # меню приходит со /start, раскладка и цвета как на образце
     [(_, m)] = await say(1, "/start")
-    assert [[k.style for k in row] for row in m.reply_markup.keyboard] == [["primary"], ["success", "primary"], [None, None]]
+    assert [[k.style for k in row] for row in m.reply_markup.keyboard] == [["primary"], [None], ["success", "primary"], [None, None]]
     for text, part in [(bot.BTN_GO, "Пришли видео"), (bot.BTN_BALANCE, "Бесплатных видео осталось: 1"),
                        (bot.BTN_VIDEOS, "появятся"), (bot.BTN_REF, "start=ref_1\n")]:
         [(_, m)] = await say(1, text)

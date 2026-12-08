@@ -27,6 +27,7 @@ import edits
 import editor
 import photos
 import plans
+import scratch
 import styles
 import subs
 import website
@@ -75,6 +76,8 @@ class Session:
     has_result: bool = False  # ролик уже был готов, дальше идут правки
     busy: bool = False
     video_id: int = 0
+    script: dict = field(default_factory=dict)  # сценарий видео с нуля (scratch.clean); пусто = клиент прислал своё видео
+    brief: str = ""  # описание, по которому написан сценарий
 
     def stop_waiting(self):
         """Выходим из всех вопросов на главный экран."""
@@ -189,9 +192,11 @@ def questions_for(option: str) -> list:
 
 BTN_GO, BTN_BALANCE, BTN_VIDEOS = "▶️ Начать монтаж", "👛 Баланс", "🎞 Мои ролики"
 BTN_REF, BTN_SUPPORT = "🎁 Реф. программа", "🎧 Поддержка"
-MENU_BUTTONS = {BTN_GO, BTN_BALANCE, BTN_VIDEOS, BTN_REF, BTN_SUPPORT}
+BTN_SCRATCH = f"✨ Видео с нуля · {plans.PRODUCTS['scratch']['stars']} ⭐"
+MENU_BUTTONS = {BTN_GO, BTN_SCRATCH, BTN_BALANCE, BTN_VIDEOS, BTN_REF, BTN_SUPPORT}
 MENU = ReplyKeyboardMarkup(  # постоянное меню под полем ввода
     keyboard=[[KeyboardButton(text=BTN_GO, style="primary")],
+              [KeyboardButton(text=BTN_SCRATCH)],
               [KeyboardButton(text=BTN_BALANCE, style="success"), KeyboardButton(text=BTN_VIDEOS, style="primary")],
               [KeyboardButton(text=BTN_REF), KeyboardButton(text=BTN_SUPPORT)]],
     resize_keyboard=True, is_persistent=True, input_field_placeholder="Пришли видео или напиши правку")
@@ -261,6 +266,22 @@ MENU_TEXT = ("🤖 Самый быстрый путь — «ИИ смонтир�
 REF_NAMES = {"intro": "начального", "cta": "финального"}
 
 
+def script_text(script: dict) -> str:
+    """Сценарий на проверку клиенту: что говорит диктор и что на экране."""
+    icons = {"photo": "🖼", "title": "🔠", "number": "🔢", "list": "📋", "bars": "📊"}
+    lines = [f"📝 {script['title']}", f"Около {scratch.seconds(script):.0f} сек · голос: {scratch.VOICES[script['voice']][3]}", ""]
+    for i, sc in enumerate(script["scenes"], 1):
+        items = [x if isinstance(x, str) else f"{x[0]} {x[1]:g} {sc['unit']}".strip() for x in sc.get("items", [])]
+        on_screen = " · ".join(x for x in (sc.get("value"), sc["text"], *items) if x)
+        lines.append(f"{i}. {icons[sc['type']]} {sc['say']}" + (f"\n     На экране: {on_screen}" if on_screen else ""))
+    if script["cta"]:
+        lines.append(f"🏁 {script['cta']}")
+    end = ("\n\n✍️ Что-то не так? Напиши, что поменять: «короче», «другой голос», «добавь про доставку».\n"
+           "🖼 Есть свои фото? Пришли, поставлю их вместо стоковых.\n"
+           "После монтажа голос и сцены уже не меняются, только субтитры, музыка и оформление.")
+    return "\n".join(lines)[:4000 - len(end)] + end
+
+
 def render(s: Session) -> tuple[str, InlineKeyboardMarkup]:
     """Что показать сейчас: текущий вопрос опроса или главное меню."""
     if s.awaiting_photos == "user":
@@ -297,6 +318,9 @@ def render(s: Session) -> tuple[str, InlineKeyboardMarkup]:
             rows.insert(0, [b(text="🎧 Сначала послушать звуки", callback_data="listen_sfx")])
         rows.append([b(text="Пропустить ➡️", callback_data=f"ans:{s.quiz[0][0]}:skip")])
         return question, InlineKeyboardMarkup(inline_keyboard=rows)
+    if s.script and not s.has_result:
+        return script_text(s.script), InlineKeyboardMarkup(inline_keyboard=[
+            [b(text="▶️ Сделать видео", callback_data="go", style="primary"), b(text="✖️ Отмена", callback_data="cancel")]])
     if s.screen:
         return f"{GROUPS[s.screen][0]}: что включить? ✅ = включено.", group_menu(s.options, s.screen)
     return MENU_TEXT, main_menu(s.options, bool(db.last_options(s.user_id)) and not s.has_result)
@@ -424,6 +448,7 @@ async def cmd_start(message: Message, command: CommandObject):
         "3️⃣ Получи ролик и пиши правки обычными словами: «субтитры больше», «убери музыку»\n\n"
         "Умею: субтитры, вырезать паузы и «э-э», музыку и вжухи, перебивки и фото, карточки с датами и названиями, "
         "начальный и финальный слайд в стиле твоего примера, описание с хэштегами.\n\n"
+        f"Нет видео? Нажми «{BTN_SCRATCH}» и опиши идею: напишу сценарий, озвучу и нарисую анимацию.\n\n"
         "Словарь имён для субтитров: /words\nВсё остальное — в меню внизу 👇",
         reply_markup=MENU,
     )
@@ -499,7 +524,7 @@ async def cmd_me(message: Message):
         text = f"Тариф: Бесплатный\nБесплатных видео осталось: {left}"
         if not left:
             text += f"\nСледующее бесплатное: {db.next_free(user)}"
-    await message.answer(f"👛 {text}\nРазовых видео: {user['credits']}\n\nПополнить через Telegram Stars:",
+    await message.answer(f"👛 {text}\nРазовых видео: {user['credits']}\nВидео с нуля: {user['scratch']}\n\nПополнить через Telegram Stars:",
                          reply_markup=plans_keyboard())
 
 
@@ -507,7 +532,8 @@ async def cmd_me(message: Message):
 async def cmd_plans(message: Message):
     await message.answer(
         f"Бесплатно: {plans.FREE_VIDEOS} видео до {plans.FREE_MAX_SEC} сек. раз в {plans.FREE_DAYS} дней.\n"
-        f"Pro: до {plans.PRO_DAILY} видео в день, до {plans.PRO_MAX_SEC // 60} минут.\n\n"
+        f"Pro: до {plans.PRO_DAILY} видео в день, до {plans.PRO_MAX_SEC // 60} минут.\n"
+        "Видео с нуля: ролик по описанию, без съёмки. Покупается отдельно, в Pro не входит.\n\n"
         "Оплата через Telegram Stars:",
         reply_markup=plans_keyboard(),
     )
@@ -531,21 +557,32 @@ async def cmd_givepro(message: Message):
 @dp.callback_query(F.data.startswith("buy:"))
 async def on_buy(call: CallbackQuery):
     key = call.data.split(":", 1)[1]
+    if key == "scratch" and not await asyncio.to_thread(scratch.ready):
+        await call.answer(SCRATCH_OFF, show_alert=True)
+        return
+    await send_invoice(call.message.chat.id, key)
+    await call.answer()
+
+
+async def send_invoice(chat_id: int, key: str):
     p = plans.PRODUCTS[key]
     await bot.send_invoice(
-        chat_id=call.message.chat.id,
+        chat_id=chat_id,
         title=p["title"],
         description=p["description"],
         payload=key,
         currency="XTR",  # XTR = Telegram Stars, платёжный провайдер не нужен
         prices=[LabeledPrice(label=p["title"], amount=p["stars"])],
     )
-    await call.answer()
 
 
 @dp.pre_checkout_query()
 async def on_pre_checkout(query: PreCheckoutQuery):
-    await query.answer(ok=query.invoice_payload in plans.PRODUCTS)
+    key = query.invoice_payload
+    if key == "scratch" and not await asyncio.to_thread(scratch.ready):  # старый счёт, а ИИ с тех пор отключился
+        await query.answer(ok=False, error_message=SCRATCH_OFF)
+        return
+    await query.answer(ok=key in plans.PRODUCTS)
 
 
 @dp.message(F.successful_payment)
@@ -558,7 +595,104 @@ async def on_paid(message: Message):
         db.add_pro_days(user_id, p["days"])
     if "credits" in p:
         db.add_credits(user_id, p["credits"])
+    if "scratch" in p:
+        db.add_scratch(user_id, p["scratch"])
+        await ask_brief(message.chat.id, user_id)
+        return
     await message.answer(f"Спасибо! «{p['title']}» активирован. Отправляй видео 🎬")
+
+
+# ---------- Видео с нуля: описание → сценарий → монтаж ----------
+
+SCRATCH_OFF = "Видео с нуля сейчас недоступно, попробуй позже. Звёзды не списаны."
+brief_waiting: set[int] = set()  # ждём описание ролика
+
+
+async def ask_brief(chat_id: int, user_id: int):
+    support_waiting.discard(user_id)
+    brief_waiting.add(user_id)
+    await bot.send_message(chat_id, "✨ Опиши ролик одним сообщением: о чём он, для кого, что важно сказать, какой длины (до минуты).\n\n"
+                           "Например: «Реклама кофейни в Алматы, 30 секунд. Свежая обжарка каждый день, капучино 900 ₸, "
+                           "открыты с 8 утра. В конце позвать в гости».\n\n"
+                           "Сначала покажу сценарий, его можно поправить.", reply_markup=MENU)
+
+
+@dp.message(Command("create"))
+@dp.message(F.text == BTN_SCRATCH)
+async def cmd_scratch(message: Message):
+    user_id = message.from_user.id
+    s = sessions.get(user_id)
+    if s and s.busy:
+        await message.answer("Я ещё монтирую прошлое видео, пришлю, когда будет готово 🙂")
+        return
+    if not await asyncio.to_thread(scratch.ready):
+        await message.answer(SCRATCH_OFF)
+        return
+    if not db.check_scratch(user_id)[0]:  # описание попросим сразу после оплаты
+        await message.answer("✨ Сделаю ролик с нуля по твоему описанию, снимать ничего не нужно: сценарий, голос диктора, "
+                             "анимированный текст, цифры и графики, фото, субтитры, музыка и звуки. Вертикальный, до минуты.")
+        await send_invoice(message.chat.id, "scratch")
+        return
+    if s and s.script and not s.has_result:  # сценарий уже написан — возвращаем к нему
+        await send_screen(s)
+        return
+    await ask_brief(message.chat.id, user_id)
+
+
+def is_brief(message: Message) -> bool:
+    """Описание ролика. Команда или кнопка меню ожидание не снимают (видео уже оплачено), присланное видео снимает."""
+    user_id, text = message.from_user.id, message.text or ""
+    if message.video or message.document:
+        brief_waiting.discard(user_id)
+    if user_id not in brief_waiting or not text.strip() or text.startswith("/") or text in MENU_BUTTONS:
+        return False
+    brief_waiting.discard(user_id)
+    return True
+
+
+@dp.message(is_brief)
+async def on_brief(message: Message):
+    user_id = message.from_user.id
+    status = await message.answer("📝 Пишу сценарий, это до минуты...")
+    try:
+        script = await asyncio.to_thread(scratch.write, message.text)
+    except Exception as e:
+        log.warning("Сценарий не написан: %s", e)
+        brief_waiting.add(user_id)
+        await status.edit_text("😔 Не получилось написать сценарий. Оплата сохранена: пришли описание ещё раз, можно подробнее.")
+        return
+    old = sessions.get(user_id)
+    if old and old.busy:  # пока писали сценарий, человек запустил другой монтаж
+        brief_waiting.add(user_id)
+        await status.edit_text("Я ещё монтирую прошлое видео 🙂 Когда пришлю его, отправь описание ещё раз.")
+        return
+    if old:
+        shutil.rmtree(old.workdir, ignore_errors=True)
+    drop_old_sessions()
+    s = sessions[user_id] = Session(user_id=user_id, chat_id=message.chat.id, file_id="", duration=scratch.seconds(script),
+                                    workdir=new_workdir(), options=scratch.options(script), script=script, brief=message.text)
+    await status.delete()
+    await send_screen(s)
+
+
+async def rewrite_script(message: Message, s: Session):
+    status = await message.answer("📝 Переписываю сценарий...")
+    try:
+        script = await asyncio.to_thread(scratch.write, s.brief, s.script, message.text)
+    except Exception as e:
+        log.warning("Сценарий не переписан: %s", e)
+        await status.edit_text("😔 Не получилось поменять сценарий, остался прежний. Напиши правку ещё раз.")
+        return
+    if sessions.get(s.user_id) is not s or s.busy or s.has_result:
+        await status.edit_text("Правка не успела: монтаж уже начался или отменён.")
+        return
+    # после сбоя монтажа мог остаться ролик по старому сценарию, а фото клиента — уже уйти в его сцены
+    (s.workdir / "input.mp4").unlink(missing_ok=True)
+    files = [[str(p), ""] for p in sorted((s.workdir / "photos").glob("*"), key=lambda p: p.stat().st_mtime)]
+    s.script, s.duration, s.options = script, scratch.seconds(script), scratch.options(script)
+    s.options.photo_files, s.options.photos = files, bool(files)
+    await status.delete()
+    await send_screen(s)
 
 
 # ---------- Приём видео и настройки ----------
@@ -951,7 +1085,7 @@ async def start_job(s: Session):
         await bot.send_message(s.chat_id, "Подожди, я ещё монтирую 🙂 Правку можно прислать после.")
         return
     if not s.has_result:
-        ok, reason, charge = db.check_quota(s.user_id, s.duration)
+        ok, reason, charge = db.check_scratch(s.user_id) if s.script else db.check_quota(s.user_id, s.duration)
         if not ok:
             await bot.send_message(s.chat_id, reason)
             return
@@ -1085,6 +1219,13 @@ async def on_text(message: Message):
 
     if s.awaiting_ref:
         await message.answer("Жду картинку-пример. Если передумал, нажми «Без примера».")
+        return
+
+    if s.script and not s.has_result:  # до монтажа любой текст — правка сценария
+        if s.busy:
+            await message.answer("Подожди, я ещё монтирую 🙂 Правки можно написать после.")
+            return
+        await rewrite_script(message, s)
         return
 
     if s.awaiting_text:
@@ -1372,11 +1513,14 @@ async def handle_job(s: Session):
         asyncio.run_coroutine_threadsafe(set_status(text), loop)
 
     try:
-        status = await bot.send_message(s.chat_id, "⬇️ Скачиваю видео...")
+        status = await bot.send_message(s.chat_id, "✨ Собираю ролик..." if s.script else "⬇️ Скачиваю видео...")
         src = s.workdir / "input.mp4"
-        if not src.exists():
-            await download_video(s.file_id, src)
         t0 = time.monotonic()
+        if not src.exists():
+            if s.script:
+                await asyncio.to_thread(scratch.build, s.script, s.workdir, s.options, on_step)
+            else:
+                await download_video(s.file_id, src)
         result, notes = await asyncio.to_thread(editor.process, src, s.workdir, s.options, on_step)
         mb = lambda who: resource.getrusage(who).ru_maxrss // 1024  # на Linux в КБ
         log.info("Монтаж за %.0f сек; пик памяти с запуска: бот %d МБ, Whisper/ffmpeg %d МБ; ядер видно: %s",
@@ -1425,7 +1569,8 @@ async def notify_interrupted():
         db.refund(v["user_id"], v["charge"] or "")
         try:
             await bot.send_message(v["chat_id"] or v["user_id"], "😔 Монтаж прервался: бот перезапускался. "
-                                   "Попытка не списана — пришли видео ещё раз, пожалуйста.")
+                                   "Попытка не списана — " + (f"нажми «{BTN_SCRATCH}» и опиши ролик ещё раз." if v["charge"] == "scratch"
+                                                             else "пришли видео ещё раз, пожалуйста."))
         except Exception as e:
             log.warning("Не предупредил user=%s о прерванном монтаже: %s", v["user_id"], e)
 
@@ -1452,7 +1597,7 @@ async def main():
     WORK_DIR.mkdir(exist_ok=True)
     await notify_interrupted()
     await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in (
-        ("start", "Что умеет бот"), ("me", "Баланс"), ("plans", "Тарифы"), ("videos", "Мои ролики"),
+        ("start", "Что умеет бот"), ("create", "Видео с нуля"), ("me", "Баланс"), ("plans", "Тарифы"), ("videos", "Мои ролики"),
         ("ref", "Реферальная программа"), ("words", "Словарь имён для субтитров"), ("support", "Поддержка"))])
     for _ in range(WORKERS):
         asyncio.create_task(worker())

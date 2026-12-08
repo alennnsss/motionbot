@@ -57,6 +57,31 @@ assert ai.clean_whooshes({"track": "нет.mp3", "phrases": [0, 1, 2, 3, 5, 99]}
     {"track": None, "phrases": [2, 5]}
 for option, field in (("music", "music_track"), ("sfx", "sfx_track")):
     assert (field, "ai") in [(q[0], v) for q in bot.questions_for(option) for _, v in q[2]], option
+# словарь имён идёт в Whisper, только когда ИИ нет и речь ещё не распознана без подсказок
+import tempfile  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+from unittest import mock  # noqa: E402
+
+import editor  # noqa: E402
+
+
+def heard(workdir, ai_on: bool) -> list[str]:
+    """Какие подсказки получил Whisper (пустой список — взяли готовую расшифровку)."""
+    hints = []
+
+    def fake_run(cmd, **_):
+        hints.append(cmd[-2])
+        Path(cmd[-1]).write_text("[]", encoding="utf-8")
+        return SimpleNamespace(returncode=0)
+    with mock.patch.object(ai, "available", lambda *a: ai_on), mock.patch.object(editor.subprocess, "run", fake_run):
+        editor._cached_words(Path("a.mp4"), Path(workdir), EditOptions(hotwords="Магжан"), lambda text: None)
+    return hints
+
+
+with tempfile.TemporaryDirectory() as d:
+    assert heard(d, ai_on=False) == ["Магжан"]
+    assert heard(d, ai_on=True) == [""]
+    assert heard(d, ai_on=False) == [], "ИИ отключился посреди монтажа — речь распознаём заново"
 # образцы для ИИ сами проходят проверку без потерь — иначе ИИ учится на том, что мы потом выбросим
 examples = ai.plan_examples()
 assert len(examples) >= 2, "нет plan_examples.json"

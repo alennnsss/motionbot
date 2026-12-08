@@ -55,6 +55,7 @@ for _name, _type in [("username", "TEXT"), ("first_name", "TEXT"), ("created", "
                      ("blocked", "INTEGER DEFAULT 0"), ("note", "TEXT"),
                      ("free_used", "INTEGER NOT NULL DEFAULT 0"),
                      ("ref_by", "INTEGER"), ("ref_paid", "INTEGER NOT NULL DEFAULT 0"),
+                     ("scratch", "INTEGER NOT NULL DEFAULT 0"),  # оплаченные видео с нуля
                      ("free_at", "TEXT")]:  # когда потрачено бесплатное видео: от этой даты считаем FREE_DAYS
     if _name not in _cols:
         conn.execute(f"ALTER TABLE users ADD COLUMN {_name} {_type}")
@@ -117,10 +118,20 @@ def check_quota(user_id: int, duration: float) -> tuple[bool, str, str]:
     return False, reason + " Купить Pro или разовое видео: /plans", ""
 
 
+def check_scratch(user_id: int) -> tuple[bool, str, str]:
+    """Видео с нуля оплачивается отдельно: Pro, бесплатное и разовые видео его не покрывают. Ответ как у check_quota."""
+    if not LIMITS_ENABLED or user_id in ADMIN_IDS:
+        return True, "", ""
+    if get_user(user_id)["scratch"] > 0:
+        return True, "", "scratch"
+    return False, f"Видео с нуля стоит {plans.PRODUCTS['scratch']['stars']} ⭐. Купить: /plans", ""
+
+
 _CHARGE_SQL = {  # что списать / вернуть за видео
     "free": ("free_used = free_used + 1", "free_used = MAX(free_used - 1, 0)"),
     "pro": ("used_today = used_today + 1", "used_today = MAX(used_today - 1, 0)"),
     "credit": ("credits = credits - 1", "credits = credits + 1"),
+    "scratch": ("scratch = scratch - 1", "scratch = scratch + 1"),
 }
 
 
@@ -149,6 +160,12 @@ def add_pro_days(user_id: int, days: int):
 def add_credits(user_id: int, amount: int):
     get_user(user_id)
     conn.execute("UPDATE users SET credits = credits + ? WHERE user_id = ?", (amount, user_id))
+    conn.commit()
+
+
+def add_scratch(user_id: int, amount: int):
+    get_user(user_id)
+    conn.execute("UPDATE users SET scratch = scratch + ? WHERE user_id = ?", (amount, user_id))
     conn.commit()
 
 

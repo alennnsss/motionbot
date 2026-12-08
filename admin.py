@@ -173,7 +173,7 @@ async def user_detail(request: web.Request):
     msg = request.query.get("msg", "")
     html = f'<p style="color:#16702b">{escape(msg)}</p>' if msg else ""
     html += f"""<div class="box"><p><b>{escape(u["first_name"] or "")}</b> {("@" + escape(u["username"])) if u["username"] else ""}
-      · ID {uid} · {plan_tag(u)} · разовых видео: {u["credits"]} · бесплатных использовано: {u["free_used"]} · сегодня: {u["used_today"]}<br>
+      · ID {uid} · {plan_tag(u)} · разовых видео: {u["credits"]} · видео с нуля: {u["scratch"]} · бесплатных использовано: {u["free_used"]} · сегодня: {u["used_today"]}<br>
       Впервые: {(u["created"] or "")[:16].replace("T", " ")} · Был: {(u["last_seen"] or "")[:16].replace("T", " ")}</p>
       <form class="inline" method="post" action="/user/{uid}/pro"><input name="days" type="number" value="30" style="width:80px">
         <button>Выдать Pro (дней)</button></form>

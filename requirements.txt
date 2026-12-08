@@ -6,3 +6,4 @@ yt-dlp
 mediapipe
 pillow
 anthropic>=2.16,<3
+piper-tts>=1.9,<2
