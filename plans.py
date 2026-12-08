@@ -13,19 +13,19 @@ PRODUCTS = {
     "one": {
         "title": "1 видео",
         "description": "Одно видео до 5 минут со всеми функциями",
-        "stars": 25,
+        "stars": 90,
         "credits": 1,
     },
     "week": {
         "title": "Pro на 7 дней",
         "description": f"До {PRO_DAILY} видео в день, ролики до 5 минут",
-        "stars": 150,
+        "stars": 300,
         "days": 7,
     },
     "month": {
         "title": "Pro на 30 дней",
         "description": f"До {PRO_DAILY} видео в день, ролики до 5 минут",
-        "stars": 450,
+        "stars": 900,
         "days": 30,
     },
 }
