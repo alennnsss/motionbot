@@ -50,6 +50,7 @@ AUDIO_EXT = {".mp3", ".m4a", ".wav", ".ogg", ".opus", ".aac", ".webm", ".mp4", "
 @dataclass
 class EditOptions:
     # по умолчанию всё выключено: пользователь сам отмечает, что нужно
+    auto: str = ""  # "run" = ИИ сам выберет весь монтаж, "done" = уже выбрал (дальше обычные настройки и правки)
     cut_silence: bool = False
     subtitles: bool = False
     music: bool = False
@@ -71,12 +72,12 @@ class EditOptions:
     sub_emotions: bool = True  # ИИ находит эмоциональные слова, они анимируются по эмоции (subs.EMOTIONS)
     replacements: list = field(default_factory=list)  # [(было, стало)] — исправления слов в субтитрах
     # музыка
-    music_track: str = "random"  # имя файла из music/, "random" или "custom"
+    music_track: str = "random"  # имя файла из music/, "random", "ai" или "custom"
     music_volume: str = "mid"
     custom_music: str = ""  # путь к звуку, который прислал клиент
     # звуковые эффекты: вжух на появление фото, щелчок на заголовок и карточки
     sfx: bool = False
-    sfx_track: str = "random"  # имя файла из sfx/whoosh/ или "random"
+    sfx_track: str = "random"  # имя файла из sfx/whoosh/, "random" или "ai" (ИИ выбирает звук и моменты)
     sfx_volume: str = "mid"
     # цвет
     color_preset: str = "bright"
@@ -223,9 +224,9 @@ def sfx_tracks(kind: str = "whoosh") -> list[Path]:
     return sorted(p for p in (SFX_DIR / kind).glob("*") if p.suffix.lower() in AUDIO_EXT)
 
 
-def pick_sfx(opt: EditOptions) -> Path | None:
+def pick_sfx(opt: EditOptions, ai_sound: str | None = None) -> Path | None:
     tracks = sfx_tracks()
-    chosen = [t for t in tracks if t.name == opt.sfx_track]
+    chosen = [t for t in tracks if t.name == (ai_sound or opt.sfx_track)]
     return chosen[0] if chosen else (random.choice(tracks) if tracks else None)
 
 
@@ -543,6 +544,67 @@ def plan_frames(base: Path, sents: list[dict], workdir: Path, n: int = 8) -> lis
     return out
 
 
+# Хороший монтаж «говорящей головы»: основа для «ИИ смонтирует всё сам», ИИ меняет её под конкретный ролик
+AUTO_BASE = dict(cut_silence=True, remove_fillers=True, subtitles=True, sub_keywords=True, autozoom=True,
+                 audio_clean=True, hook=True, ai_plan=True, aspect="9:16", music=True, music_track="ai",
+                 sfx=True, sfx_track="ai")
+NEED_SPEECH = ["cut_silence", "remove_fillers", "subtitles", "sub_keywords", "autozoom", "ai_plan", "term_images", "max_len"]
+
+
+def phrases(words: list | None, start: float, end: float) -> list[dict]:
+    """Фразы куска. Речи нет — пустые отметки через равные промежутки, чтобы ИИ увидел хотя бы кадры."""
+    found = [s for s in ai.sentences(words or []) if start <= s["start"] < end]
+    step = (end - start) / 4
+    return found or [{"i": k, "start": start + k * step, "end": start + (k + 1) * step, "text": ""} for k in range(4)]
+
+
+def auto_setup(src: Path, workdir: Path, opt: EditOptions, duration: float, audio: bool, on_step, notes: list):
+    """«ИИ смонтирует всё сам»: заполняет настройки. То, что клиент уже выбрал сам, не трогаем."""
+    default = EditOptions()
+    base, words = src, []
+    if audio:
+        on_step("🤖 Смотрю и слушаю видео...")
+        base = _cached_cut(src, workdir, duration, [])
+        words = _cached_words(base, workdir, opt, on_step)
+    chosen, summary = dict(AUTO_BASE), ""
+    if ai.available():
+        on_step("🤖 ИИ решает, как смонтировать...")
+        length = get_duration(base)
+        sents = phrases(words, 0, length)
+        data = ai_cached(workdir, "auto", json.dumps(sents, ensure_ascii=False),
+                         lambda: ai.auto_settings(sents, plan_frames(base, sents, workdir, 6), length), {})
+        chosen.update(ai.clean_auto(data, default))
+        summary = data.get("summary")
+    if not words:
+        chosen.update({k: getattr(default, k) for k in NEED_SPEECH})
+    chosen["smart_cut"] = bool(chosen.get("max_len"))
+    for k, v in chosen.items():
+        if getattr(opt, k) == getattr(default, k):
+            setattr(opt, k, v)
+    opt.auto = "done"
+    notes.append(f"🤖 {summary.strip()[:300]}" if isinstance(summary, str) and summary.strip()
+                 else "🤖 ИИ не ответил, поэтому собрал ролик по стандартной схеме")
+
+
+def ai_music(base: Path, workdir: Path, opt: EditOptions, sents: list[dict], on_step):
+    """Трек под смысл ролика. Запоминаем его в настройках, чтобы «другую музыку» меняла именно его."""
+    on_step("🤖 ИИ подбирает музыку...")
+    names = [t.name for t in music_tracks()]
+    track = ai_cached(workdir, "music", json.dumps([names, sents], ensure_ascii=False),
+                      lambda: ai.pick_music(names, sents, plan_frames(base, sents, workdir, 4)), None)
+    if track:
+        opt.music_track = track
+
+
+def ai_whooshes(workdir: Path, sents: list[dict], start: float, on_step) -> tuple[str | None, list[float]]:
+    """Звук и моменты вжухов от начала куска. Чуть раньше фразы: шум поверх первого слога мешает разобрать слово."""
+    on_step("🤖 ИИ расставляет вжухи...")
+    names = [t.name for t in sfx_tracks()]
+    plan = ai_cached(workdir, "sfx", json.dumps([names, sents], ensure_ascii=False),
+                     lambda: ai.plan_whooshes(names, sents), {"track": None, "phrases": []})
+    return plan["track"], [max(s["start"] - start - 0.08, 0) for s in sents if s["i"] in plan["phrases"]]
+
+
 def ai_plan(workdir: Path, opt: EditOptions, words, start: float, end: float, use_ai: bool, on_step, notes: list,
             base: Path | None = None):
     """План ИИ → перебивки [(файл, раскладка, начало, конец)] и карточки [(начало, конец, текст)], время от начала куска."""
@@ -644,6 +706,8 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     duration = get_duration(src)
     audio = has_audio(src)
     log.info("Монтаж: %s, длина=%.1f сек, звук=%s, опции=%s", src.name, duration, audio, asdict(opt))
+    if opt.auto == "run":
+        auto_setup(src, workdir, opt, duration, audio, on_step, notes)
 
     base = src
     if opt.cut_silence and audio:
@@ -653,7 +717,9 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
 
     words = None
     need_words = audio and (opt.subtitles or opt.remove_fillers or opt.smart_cut or opt.sub_keywords
-                            or (opt.hook and not opt.hook_text) or opt.term_images or opt.ai_plan)
+                            or (opt.hook and not opt.hook_text) or opt.term_images or opt.ai_plan
+                            or (ai.available() and ((opt.music and opt.music_track == "ai")
+                                                    or (opt.sfx and opt.sfx_track == "ai"))))
     if need_words:
         words = _cached_words(base, workdir, opt, on_step)
     if opt.remove_fillers and words:
@@ -760,6 +826,11 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         names = {"behind": "за человеком", "full": "на весь экран", "top": "сверху", "card": "карточкой"}
         notes.append(f"🖼 Фото: {len(photos)} шт. ({', '.join(dict.fromkeys(names.get(x, x) for x in layouts))})")
 
+    if use_ai and opt.music and opt.music_track == "ai":
+        ai_music(base, workdir, opt, phrases(words, start, end), on_step)
+    ai_sound, accents = None, []
+    if use_ai and words and opt.sfx and opt.sfx_track == "ai":
+        ai_sound, accents = ai_whooshes(workdir, phrases(words, start, end), start, on_step)
     on_step("🎬 Собираю итоговое видео...")
     music = pick_music(opt) if opt.music else None
     if opt.music and not music:
@@ -829,13 +900,15 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         music_idx = n_inputs
         n_inputs += 1
     # звуковые эффекты: вжух на появление фото и перебивок, щелчок на заголовок и карточки
-    whoosh = pick_sfx(opt) if opt.sfx else None
+    whoosh = pick_sfx(opt, ai_sound) if opt.sfx else None
     pop = next(iter(sfx_tracks("pop")), None) if opt.sfx else None
     sfx = []  # (номер входа, громкость, [время, ...])
     if opt.sfx and not whoosh:
         notes.append("Звуковые эффекты не добавлены: нет файлов в sfx/ (python tools/get_sfx.py)")
     vol = SFX_VOLUME.get(opt.sfx_volume, 0.45)
-    for path, times, k in ((whoosh, sorted([a for a, _ in busy] + [m[2] for m in media if (m[2], m[3]) not in busy]), 1),
+    shown = [a for a, _ in busy] + [m[2] for m in media if (m[2], m[3]) not in busy]
+    shown += [t for t in accents if all(abs(t - a) > 1.5 for a in shown)]  # не два вжуха подряд
+    for path, times, k in ((whoosh, sorted(shown), 1),
                            (pop, ([0.0] if hook_text else []) + [c[0] for c in cards], 0.6)):
         if path and times:
             peak = sfx_peak(path)  # звук бьёт сильнее всего в момент появления, а не раньше

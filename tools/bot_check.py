@@ -45,6 +45,17 @@ plan = ai.clean_plan({"broll": [{"phrase": 0, "layout": "full", "query": "house"
 assert plan["broll"] == [[0, "full", "house"], [3, "top", "plan"]], plan  # 17.5 сек → не больше 2
 assert plan["cards"] == [[1, "1947"]], plan
 assert ai.clean_plan("not a dict", sents) == {"broll": [], "cards": []}
+# автомонтаж: мусор от ИИ отбрасывается, слайд без своего текста не ставится
+got = ai.clean_auto({"settings": {"sub_preset": "bold", "aspect": "4:5", "max_len": 45, "cta": True, "music": "да",
+                                  "color_preset": ["warm"], "bot_token": "x"}}, EditOptions())
+assert got == {**bot.subs.PRESETS["bold"][1], "aspect": "4:5"}, got
+assert ai.clean_auto({"settings": "junk"}, EditOptions()) == {}
+assert ai.clean_auto({"settings": {"cta": True, "cta_text": "Пишите в директ"}}, EditOptions())["cta"] is True
+# вжухи: не на первой фразе, не чаще раза в 4 сек, только существующие фразы и звуки
+assert ai.clean_whooshes({"track": "нет.mp3", "phrases": [0, 1, 2, 3, 5, 99]}, ["a.mp3"], sents) == \
+    {"track": None, "phrases": [2, 5]}
+for option, field in (("music", "music_track"), ("sfx", "sfx_track")):
+    assert (field, "ai") in [(q[0], v) for q in bot.questions_for(option) for _, v in q[2]], option
 # образцы для ИИ сами проходят проверку без потерь — иначе ИИ учится на том, что мы потом выбросим
 examples = ai.plan_examples()
 assert len(examples) >= 2, "нет plan_examples.json"

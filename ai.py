@@ -16,11 +16,15 @@ import urllib.request
 
 import styles
 import subs
-from config import ANTHROPIC_API_KEY, CLAUDE_MODEL, OLLAMA_MODEL, OLLAMA_URL, OLLAMA_VISION_MODEL
+from config import (ANTHROPIC_API_KEY, CLAUDE_MODEL, MUSIC_DIR, OLLAMA_MODEL, OLLAMA_URL, OLLAMA_VISION_MODEL,
+                    SFX_DIR)
 
 log = logging.getLogger("motionbot.ai")
 _checked = {}  # модель → (когда проверяли, есть ли)
 _claude = None
+# "ai" — подберёт ИИ по смыслу ролика, "random" — случайный, иначе имя файла
+MUSIC_CHOICES = ["ai", "random", *sorted(p.name for p in MUSIC_DIR.glob("*.mp3"))]
+SFX_CHOICES = ["ai", "random", *sorted(p.name for p in (SFX_DIR / "whoosh").glob("*.mp3"))]
 
 
 def available(model: str = OLLAMA_MODEL) -> bool:
@@ -115,10 +119,13 @@ FIELDS = {
     "sub_pos": '"bottom" | "center" | "top"',
     "sub_style": '"outline" (обводка) | "box" (тёмная плашка) | "caps" (капсом)',
     "sub_words": "int — слов на экране за раз: 1-4",
+    "music_track": " | ".join(f'"{n}"' for n in MUSIC_CHOICES) + ' — трек; "ai" = подобрать по смыслу ролика',
     "music_volume": '"low" | "mid" | "high"',
     "color_preset": '"bright" | "warm" | "cold" | "cinema" | "bw"',
     "photo_mode": '"overlay" (поверх) | "background" (за человеком) | "mix" (вперемешку: за человеком, на весь экран, карточкой, сверху)',
     "sfx": "bool — звуковые эффекты: вжух, когда появляется фото",
+    "sfx_track": " | ".join(f'"{n}"' for n in SFX_CHOICES) + ' — какой вжух; "ai" = ИИ сам выберет звук и моменты',
+    "sfx_volume": '"low" | "mid" | "high"',
     "smart_cut": "bool — выбрать самый интересный кусок (вместе с max_len)",
     "sub_anim": '"pop" (выпрыгивают) | "karaoke" (подсветка текущего слова) | "boxword" (плашка под текущим словом) | '
                 '"duo" (маленькие слова + большое акцентное) | "typewriter" (по одному слову) | "slide" (выезжают снизу) | '
@@ -158,6 +165,7 @@ def _valid(field: str, value, current):
         "sub_style": {"outline", "box", "caps"}, "music_volume": {"low", "mid", "high"},
         "color_preset": {"bright", "warm", "cold", "cinema", "bw"}, "photo_mode": {"overlay", "background", "mix"},
         "sfx_volume": {"low", "mid", "high"},
+        "music_track": set(MUSIC_CHOICES), "sfx_track": set(SFX_CHOICES),
         "sub_font": {t for t, _, _ in styles.FONTS},
         "sub_anim": set(subs.ANIMATIONS), "photo_style": {"card", "top", "full"},
     }
@@ -355,6 +363,96 @@ def clean_plan(data: dict, sents: list[dict]) -> dict:
                 cards.append([it["phrase"], text])
     # человек в кадре хотя бы половину времени: перебивка ~3 сек, значит не больше одной на 6 сек
     return {"broll": broll[:max(1, int(length / 6))], "cards": cards[:3]}
+
+
+# ---------- 2в. «ИИ смонтирует всё сам»: настройки, музыка, вжухи ----------
+
+AUTO_FIELDS = ["cut_silence", "remove_fillers", "subtitles", "sub_keywords", "sub_emotions", "autozoom", "audio_clean",
+               "color", "color_preset", "fades", "aspect", "max_len", "hook", "hook_text", "cta", "cta_text", "cta_bg",
+               "ai_plan", "term_images", "music_volume", "sfx_volume"]  # музыка и вжухи есть всегда
+
+AUTO_SYSTEM = (
+    "Ты опытный монтажёр Reels и TikTok. Клиент прислал видео и доверил тебе весь монтаж. По фразам и кадрам пойми, "
+    "что это за ролик (реклама, экспертный, личный, обучающий, влог), и реши, как его смонтировать. Настройки:\n"
+    + "\n".join(f"- {k}: {FIELDS[k]}" for k in AUTO_FIELDS)
+    + "\n- sub_preset: готовый стиль субтитров: "
+    + " | ".join(f'"{k}" ({title})' for k, (title, _) in subs.PRESETS.items())
+    + "\n\nПравила:\n"
+    "- стиль единый: серьёзная тема — сдержанные субтитры, спокойный цвет; лёгкая — ярче и динамичнее;\n"
+    "- не включай всё подряд: каждый приём должен помогать этому ролику;\n"
+    "- max_len: 0, 60, 30 или 15. Сокращай, только если видео длинное и в нём много лишнего, иначе 0;\n"
+    "- если в кадре уже есть вшитые субтитры, не ставь свои;\n"
+    "- cta включай, только если автор сам к чему-то призывает, и пиши cta_text его словами: не придумывай подарки, "
+    "скидки и обещания;\n"
+    "- hook_text — до 6 слов на языке ролика, только о том, что правда есть в ролике.\n"
+    "Ответь JSON: {\"settings\": {настройка: значение}, \"summary\": \"одно предложение клиенту до 120 знаков: что за ролик "
+    "и какой монтаж ты выбрал\"}."
+)
+
+
+def _scene(sents: list[dict], frames: list[tuple[int, str]]) -> dict:
+    """Фразы и кадры ролика для вопроса к ИИ: аргументы ask_json."""
+    short = [{"i": s["i"], "t": f'{s["start"]:.0f}-{s["end"]:.0f}', "text": s["text"]} for s in sents]
+    user = "Фразы: " + (json.dumps(short, ensure_ascii=False)[:7000] if any(s["text"] for s in sents) else "речи нет")
+    return {"user": user + (f"\nПриложены кадры ролика по порядку: {len(frames)}" if frames else ""),
+            "images": [b for _, b in frames] or None}
+
+
+def auto_settings(sents: list[dict], frames: list, duration: float) -> dict:
+    """ИИ выбирает весь монтаж. Возвращает {"settings": {...}, "summary": "..."}, проверяет их clean_auto."""
+    scene = _scene(sents, frames)
+    data = ask_json(AUTO_SYSTEM, f"Длина: {duration:.0f} сек. {scene['user']}", images=scene["images"])
+    return data if isinstance(data, dict) else {}
+
+
+def clean_auto(data: dict, options) -> dict:
+    """Ответ ИИ → только допустимые настройки."""
+    raw = data.get("settings")
+    raw = raw if isinstance(raw, dict) else {}
+    result = {}
+    preset = raw.get("sub_preset")
+    if isinstance(preset, str) and preset in subs.PRESETS:
+        result.update(subs.PRESETS[preset][1])
+    for field in AUTO_FIELDS:
+        value = _valid(field, raw[field], getattr(options, field)) if isinstance(raw.get(field), (str, int, float)) else None
+        if value is not None:
+            result[field] = value
+    if result.get("max_len") not in (0, 60, 30, 15):
+        result.pop("max_len", None)
+    if not result.get("cta_text"):  # стандартный текст слайда обещает подарок — без своего текста слайд не ставим
+        result.pop("cta", None)
+    return result
+
+
+def pick_music(tracks: list[str], sents: list[dict], frames: list) -> str | None:
+    """Трек под настроение ролика: имя из списка."""
+    data = ask_json(
+        "Ты подбираешь фоновую музыку к короткому ролику. Пойми тему и настроение и выбери один трек из списка: "
+        f"{json.dumps(tracks, ensure_ascii=False)}. Музыка не должна спорить со смыслом: к серьёзному или грустному — "
+        "не весёлую. Ответь JSON: {\"track\": \"имя из списка\"}.", **_scene(sents, frames))
+    return data.get("track") if data.get("track") in tracks else None
+
+
+def plan_whooshes(sounds: list[str], sents: list[dict]) -> dict:
+    """Какой вжух и перед какими фразами. Возвращает {"track": имя или None, "phrases": [номера]}."""
+    data = ask_json(
+        "Ты звукорежиссёр коротких роликов. Выбери один звук «вжух» из списка под настроение ролика: "
+        f"{json.dumps(sounds, ensure_ascii=False)}. И выбери фразы, перед которыми он прозвучит: смена мысли, новый "
+        "пункт, неожиданный поворот, главный вывод. Немного: не чаще раза в 5 секунд, не перед первой фразой. "
+        "В грустном или очень серьёзном ролике можно ни одной. "
+        "Ответь JSON: {\"track\": \"имя из списка\", \"phrases\": [номера фраз]}.", **_scene(sents, []))
+    return clean_whooshes(data, sounds, sents)
+
+
+def clean_whooshes(data: dict, sounds: list[str], sents: list[dict]) -> dict:
+    """Проверяем ответ ИИ: звук из списка, фразы существуют, между вжухами не меньше 4 секунд."""
+    asked = data.get("phrases") if isinstance(data.get("phrases"), list) else []
+    phrases, last = [], sents[0]["start"] if sents else 0
+    for s in sents[1:]:
+        if s["i"] in asked and s["start"] - last >= 4:
+            phrases.append(s["i"])
+            last = s["start"]
+    return {"track": data.get("track") if data.get("track") in sounds else None, "phrases": phrases}
 
 
 def image_matches(path, query: str) -> bool | None:

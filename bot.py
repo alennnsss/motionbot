@@ -147,13 +147,14 @@ def questions_for(option: str) -> list:
         tracks = [(f"🎵 {i}. {p.stem.split(' ', 1)[-1]}", p.name) for i, p in enumerate(editor.music_tracks(), 1)]
         return [
             ("music_track", "🎵 Какую музыку поставить?",
-             tracks + [("🎲 Случайную", "random"), ("🔗 Свою: ссылка или файл", "custom")]),
+             [("🤖 ИИ подберёт под ролик", "ai")] + tracks + [("🎲 Случайную", "random"), ("🔗 Свою: ссылка или файл", "custom")]),
             ("music_volume", "🔊 Насколько громко?", [("Тихо", "low"), ("Средне", "mid"), ("Громко", "high")]),
         ]
     if option == "sfx":
         sounds = [(f"💨 {i}. {p.stem.split(' ', 1)[-1]}", p.name) for i, p in enumerate(editor.sfx_tracks(), 1)]
         return [
-            ("sfx_track", "💨 Какой вжух ставить, когда появляется фото?", sounds + [("🎲 Случайный", "random")]),
+            ("sfx_track", "💨 Какой вжух ставить, когда появляется фото? ИИ может сам выбрать звук и расставить "
+             "вжухи по смыслу речи, даже без фото.", [("🤖 ИИ сделает сам", "ai")] + sounds + [("🎲 Случайный", "random")]),
             ("sfx_volume", "🔊 Насколько громко?", [("Тихо", "low"), ("Средне", "mid"), ("Громко", "high")]),
         ]
     if option == "photos":
@@ -196,7 +197,9 @@ def onoff(flag: bool) -> str:
 def main_menu(o: editor.EditOptions) -> InlineKeyboardMarkup:
     aspect = "оригинал" if o.aspect == "orig" else o.aspect
     length = f"до {o.max_len} сек" if o.max_len else "полностью"
+    auto = [] if o.auto == "done" else [[b(text="🤖 ИИ смонтирует всё сам", callback_data="auto", style="primary")]]
     return InlineKeyboardMarkup(inline_keyboard=[
+        *auto,
         [b(text=f"{onoff(o.cut_silence)} Убрать паузы", callback_data="opt:cut_silence"),
          b(text=f"{onoff(o.subtitles)} Субтитры", callback_data="opt:subtitles")],
         [b(text=f"{onoff(o.music)} Музыка", callback_data="opt:music"),
@@ -220,7 +223,9 @@ def main_menu(o: editor.EditOptions) -> InlineKeyboardMarkup:
 
 
 CYCLES = {"aspect": editor.ASPECTS, "max_len": editor.LENGTHS}
-MENU_TEXT = ("✍️ Опиши своими словами, каким хочешь ролик, например: «реклама кофейни, динамично, субтитры "
+MENU_TEXT = ("🤖 Не хочешь выбирать? Нажми «ИИ смонтирует всё сам»: он посмотрит видео, подберёт стиль, музыку и "
+             "вжухи и сразу начнёт монтаж.\n\n"
+             "✍️ Опиши своими словами, каким хочешь ролик, например: «реклама кофейни, динамично, субтитры "
              "по одному слову, в конце призыв прийти» — я настрою и задам пару вопросов.\n\n"
              "Или отметь вручную, что сделать с видео (✅ = включено), и нажми «Начать монтаж».\n\n"
              "🔗 Есть сайт? Пришли ссылку — возьму с него название, преимущества, контакты и фото для ролика.")
@@ -800,7 +805,7 @@ async def on_cancel(call: CallbackQuery):
     await call.message.edit_text("Отменено. Можешь отправить другое видео.")
 
 
-@dp.callback_query(F.data == "go")
+@dp.callback_query(F.data.in_({"go", "auto"}))
 async def on_go(call: CallbackQuery):
     s = get_session(call)
     if not s:
@@ -810,11 +815,13 @@ async def on_go(call: CallbackQuery):
         await call.answer("Уже монтирую, подожди 🙂", show_alert=True)
         return
     o = s.options
-    if not (o.cut_silence or o.subtitles or o.music or o.fades or o.color or o.aspect != "orig" or o.max_len
+    if o.auto != "done":  # «Начать монтаж» после неудачного автомонтажа — уже ручной режим
+        o.auto = "run" if call.data == "auto" else ""
+    if not (o.auto == "run" or o.ai_plan or (o.sfx and o.sfx_track == "ai") or o.cut_silence or o.subtitles or o.music or o.fades or o.color or o.aspect != "orig" or o.max_len
             or o.photos or o.remove_fillers or o.autozoom or o.hook or o.audio_clean or o.cta or o.term_images):
         await call.answer("Ничего не выбрано. Отметь хотя бы одну опцию.", show_alert=True)
         return
-    await call.message.edit_text("⏳ Принято!")
+    await call.message.edit_text("🤖 Принято! Всё выберу сам." if o.auto == "run" else "⏳ Принято!")
     await start_job(s)
 
 

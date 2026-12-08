@@ -133,7 +133,7 @@ def videos_table(rows) -> str:
     out = "<table><tr><th>#</th><th>Когда</th><th>Пользователь</th><th>Длина</th><th>Что</th><th>Статус</th></tr>"
     for r in rows:
         opts = json.loads(r["options"] or "{}")
-        what = ", ".join(k for k in ("cut_silence", "subtitles", "music", "photos", "color", "cta") if opts.get(k))
+        what = ", ".join(k for k in ("auto", "cut_silence", "subtitles", "music", "photos", "color", "cta") if opts.get(k))
         status = ('<span class="tag ok">готово</span>' if r["status"] == "done" else
                   f'<span class="tag err" title="{escape(r["error"] or "")}">ошибка</span>' if r["status"] == "error"
                   else '<span class="tag">в очереди</span>')

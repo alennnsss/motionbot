@@ -51,3 +51,30 @@ with tempfile.TemporaryDirectory() as tmp:
     r, g, b = (ord(c) for c in red.stdout[:3])
     assert r > 180 and g < 80 and b < 80, (r, g, b)
     print("ok plan", notes)
+
+    # автомонтаж: ИИ выбирает настройки, музыку и вжухи; выбранное клиентом (1:1) остаётся
+    track, sound = editor.music_tracks()[17].name, editor.sfx_tracks()[2].name
+    editor.ai.auto_settings = lambda sents, frames, d: frames and {
+        "settings": {"sub_preset": "bold", "ai_plan": False, "aspect": "4:5", "hook_text": "Дом в горах"}, "summary": "Реклама дома"}
+    editor.ai.correct_words = lambda *a: []
+    editor.ai.keywords = lambda *a: []
+    editor.ai.pick_music = lambda names, sents, frames: track
+    editor.ai.plan_whooshes = lambda names, sents: {"track": sound, "phrases": [1]}
+    wd = T / "auto"
+    wd.mkdir()
+    o = editor.EditOptions(auto="run", aspect="1:1")
+    out, notes = editor.process(T / "base.mp4", wd, o)
+    assert (o.auto, o.aspect, o.sub_anim, o.sub_pos, o.ai_plan, o.music_track) == \
+        ("done", "1:1", "karaoke", "center", False, track), o
+    assert "🤖 Реклама дома" in notes and "🔊 Звуковые эффекты: 2" in notes, notes  # щелчок на заголовок + вжух на 2-й фразе
+    print("ok auto", notes)
+
+    # ИИ недоступен и речи нет: ролик всё равно собирается
+    editor.ai.available = lambda: False
+    editor._cached_words = lambda *a: []
+    wd = T / "auto_off"
+    wd.mkdir()
+    o = editor.EditOptions(auto="run")
+    out, notes = editor.process(T / "base.mp4", wd, o)
+    assert o.music and not o.subtitles and not o.cut_silence and "стандартной схеме" in notes[0], notes
+    print("ok auto без ИИ", notes)

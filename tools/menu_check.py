@@ -131,6 +131,15 @@ async def main():
     out = await say(2, video=Video(file_id="V", file_unique_id="v", width=1, height=1, duration=5))
     assert out[0][1].text == bot.MENU_TEXT and not bot.support_waiting
 
+    # «ИИ смонтирует всё сам»: сразу в очередь, без опроса; «Начать монтаж» без настроек по-прежнему не запускается
+    s = bot.sessions[2]
+    assert await press(2, "go") == [] and not s.busy
+    await press(2, "auto")
+    assert s.busy and s.options.auto == "run" and bot.queue.get_nowait() is s
+    s.busy = False
+    s.options.auto = "done"
+    assert all(k.callback_data != "auto" for row in bot.main_menu(s.options).inline_keyboard for k in row)
+
     # готовый ролик сохраняется в «Мои ролики»
     s = bot.sessions[2]
     (s.workdir / "input.mp4").write_bytes(b"x")
