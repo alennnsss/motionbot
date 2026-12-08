@@ -14,6 +14,7 @@ import logging
 import time
 import urllib.request
 
+import slides
 import styles
 import subs
 from config import (ANTHROPIC_API_KEY, CLAUDE_MODEL, MUSIC_DIR, OLLAMA_MODEL, OLLAMA_URL, OLLAMA_VISION_MODEL,
@@ -22,6 +23,7 @@ from config import (ANTHROPIC_API_KEY, CLAUDE_MODEL, MUSIC_DIR, OLLAMA_MODEL, OL
 log = logging.getLogger("motionbot.ai")
 _checked = {}  # модель → (когда проверяли, есть ли)
 _claude = None
+_key_bad_until = 0.0  # Claude ответил «неверный ключ»: столько времени считаем, что ИИ нет, и говорим об этом честно
 # "ai" — подберёт ИИ по смыслу ролика, "random" — случайный, иначе имя файла
 MUSIC_CHOICES = ["ai", "random", *sorted(p.name for p in MUSIC_DIR.glob("*.mp3"))]
 SFX_CHOICES = ["ai", "random", *sorted(p.name for p in (SFX_DIR / "whoosh").glob("*.mp3"))]
@@ -30,7 +32,7 @@ SFX_CHOICES = ["ai", "random", *sorted(p.name for p in (SFX_DIR / "whoosh").glob
 def available(model: str = OLLAMA_MODEL) -> bool:
     """Есть ли ИИ: ключ Claude или запущенная Ollama со скачанной моделью. Ollama проверяем не чаще раза в минуту."""
     if ANTHROPIC_API_KEY:
-        return True  # Claude умеет всё, включая картинки
+        return time.time() > _key_bad_until  # Claude умеет всё, включая картинки
     if not model:
         return False
     when, ok = _checked.get(model, (0.0, False))
@@ -72,26 +74,53 @@ def ask_json(system: str, user: str, timeout: int = 120, examples: list | None =
     return json.loads(content)
 
 
+def _client():
+    import anthropic
+    global _claude
+    if _claude is None:
+        _claude = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+    return _claude
+
+
+def key_error() -> str | None:
+    """Проверка ключа при запуске (бесплатный запрос). Возвращает текст ошибки, если Claude ключ не принял."""
+    global _key_bad_until
+    if not ANTHROPIC_API_KEY:
+        return None
+    import anthropic
+    try:
+        _client().models.list(limit=1)
+    except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as e:
+        _key_bad_until = time.time() + 600
+        return str(e)
+    except Exception as e:  # нет сети и т.п. — это не про ключ
+        log.warning("Не проверил ключ Claude: %s", e)
+    return None
+
+
 def _media_type(b64: str) -> str:
     return {"iVBOR": "image/png", "UklGR": "image/webp", "R0lGO": "image/gif"}.get(b64[:5], "image/jpeg")
 
 
 def _ask_claude(system: str, user: str, timeout: int, examples: list | None, images: list | None) -> dict:
     import anthropic
-    global _claude
-    if _claude is None:
-        _claude = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+    global _key_bad_until
     shots = [{"role": r, "content": c} for q, a in examples or [] for r, c in (("user", q), ("assistant", a))]
     content = [{"type": "image", "source": {"type": "base64", "media_type": _media_type(i), "data": i}}
                for i in images or []] + [{"type": "text", "text": user}]
-    resp = _claude.with_options(timeout=max(timeout, 60)).beta.messages.create(
-        model=CLAUDE_MODEL,
-        max_tokens=16000,
-        system=system + "\nОтвечай только JSON-объектом, без пояснений и без ```.",
-        messages=[*shots, {"role": "user", "content": content}],
-        betas=["server-side-fallback-2026-07-01"],
-        fallbacks="default",  # если модель откажет по правилам безопасности, ответит запасная
-    )
+    try:
+        resp = _client().with_options(timeout=max(timeout, 60)).beta.messages.create(
+            model=CLAUDE_MODEL,
+            max_tokens=16000,
+            system=system + "\nОтвечай только JSON-объектом, без пояснений и без ```.",
+            messages=[*shots, {"role": "user", "content": content}],
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",  # если модель откажет по правилам безопасности, ответит запасная
+        )
+    except anthropic.AuthenticationError:
+        _key_bad_until = time.time() + 600
+        log.error("Claude не принял ANTHROPIC_API_KEY: все функции ИИ выключены, поменяй ключ")
+        raise
     if resp.stop_reason == "refusal":
         raise RuntimeError(f"Claude отказался отвечать: {resp.stop_details}")
     text = "".join(b.text for b in resp.content if b.type == "text")
@@ -117,7 +146,7 @@ FIELDS = {
     "sub_font": " | ".join(f'"{t}"' for t, _, _ in styles.FONTS),
     "sub_size": '"S" | "M" | "L" | "XL"',
     "sub_pos": '"bottom" | "center" | "top"',
-    "sub_style": '"outline" (обводка) | "box" (тёмная плашка) | "caps" (капсом)',
+    "sub_style": '"outline" (обычный) | "caps" (капсом)',
     "sub_words": "int — слов на экране за раз: 1-4",
     "music_track": " | ".join(f'"{n}"' for n in MUSIC_CHOICES) + ' — трек; "ai" = подобрать по смыслу ролика',
     "music_volume": '"low" | "mid" | "high"',
@@ -127,7 +156,7 @@ FIELDS = {
     "sfx_track": " | ".join(f'"{n}"' for n in SFX_CHOICES) + ' — какой вжух; "ai" = ИИ сам выберет звук и моменты',
     "sfx_volume": '"low" | "mid" | "high"',
     "smart_cut": "bool — выбрать самый интересный кусок (вместе с max_len)",
-    "sub_anim": '"pop" (выпрыгивают) | "karaoke" (подсветка текущего слова) | "boxword" (плашка под текущим словом) | '
+    "sub_anim": '"pop" (выпрыгивают) | "karaoke" (подсветка текущего слова) | '
                 '"duo" (маленькие слова + большое акцентное) | "typewriter" (по одному слову) | "slide" (выезжают снизу) | '
                 '"bounce" (пружинка) | "blur" (из размытия) | "fade" | "none"',
     "photo_style": '"card" (карточка сверху) | "top" (верхняя половина кадра) | "full" (на весь экран) — как показывать картинки',
@@ -143,7 +172,8 @@ FIELDS = {
     "cta": "bool — финальный слайд с призывом",
     "cta_text": "str — текст финального слайда",
     "cta_bg": "цвет фона финального слайда, как sub_color",
-    "ai_plan": "bool — монтаж как у агентства: ИИ сам ставит перебивки и инфо-карточки",
+    "ai_plan": "bool — монтаж как у агентства: ИИ сам ставит перебивки",
+    "facts": "bool — когда звучит дата, цена, цифра или важное название, показать его крупной карточкой над человеком",
 }
 
 EDIT_SYSTEM = (
@@ -162,7 +192,7 @@ def _valid(field: str, value, current):
     allowed = {
         "aspect": {"9:16", "1:1", "4:5", "orig"}, "language": {"auto", "ru", "kk"},
         "sub_size": {"S", "M", "L", "XL"}, "sub_pos": {"bottom", "center", "top"},
-        "sub_style": {"outline", "box", "caps"}, "music_volume": {"low", "mid", "high"},
+        "sub_style": {"outline", "caps"}, "music_volume": {"low", "mid", "high"},
         "color_preset": {"bright", "warm", "cold", "cinema", "bw"}, "photo_mode": {"overlay", "background", "mix"},
         "sfx_volume": {"low", "mid", "high"},
         "music_track": set(MUSIC_CHOICES), "sfx_track": set(SFX_CHOICES),
@@ -309,7 +339,8 @@ PLAN_SYSTEM = (
     "когда человек объясняет, а картинка поясняет;\n"
     "- query — 2-4 слова на английском для фотостока: конкретный предмет из фразы, а не абстракция и не настроение "
     "(\"panoramic window\", а не \"large floor to ceiling windows morning view\");\n"
-    "- карточка — только для числа, даты, цены, термина или перевода, до 5 слов, на языке ролика, редко (1-3 на ролик);\n"
+    "- карточка — только для числа, даты, цены, термина, перевода или короткого перечисления (\"трубы, вентиляция, "
+    "электрика\"; перебивку на эту фразу не ставь), до 5 слов и 40 знаков, на языке ролика, редко (1-3 на ролик);\n"
     "- не выдумывай фактов, которых нет во фразе;\n"
     "- если приложены кадры ролика (подписаны номерами фраз), смотри, что в кадре: не закрывай перебивкой момент, "
     "где на экране уже показывают важное (товар, экран, документ, жест); \"top\" не ставь, если голова человека "
@@ -369,7 +400,7 @@ def clean_plan(data: dict, sents: list[dict]) -> dict:
 
 AUTO_FIELDS = ["cut_silence", "remove_fillers", "subtitles", "sub_keywords", "sub_emotions", "autozoom", "audio_clean",
                "color", "color_preset", "fades", "aspect", "max_len", "hook", "hook_text", "cta", "cta_text", "cta_bg",
-               "ai_plan", "term_images", "music_volume", "sfx_volume"]  # музыка и вжухи есть всегда
+               "ai_plan", "facts", "music_volume", "sfx_volume"]  # музыка и вжухи есть всегда
 
 AUTO_SYSTEM = (
     "Ты опытный монтажёр Reels и TikTok. Клиент прислал видео и доверил тебе весь монтаж. По фразам и кадрам пойми, "
@@ -422,6 +453,58 @@ def clean_auto(data: dict, options) -> dict:
     if not result.get("cta_text"):  # стандартный текст слайда обещает подарок — без своего текста слайд не ставим
         result.pop("cta", None)
     return result
+
+
+def key_facts(sents: list[dict]) -> list[list]:
+    """Даты, цены, цифры и названия, которые зрителю легче понять, увидев. [[номер фразы, слово, текст, пояснение]]"""
+    data = ask_json(
+        "Ты монтажёр Reels. Найди в речи то, что зрителю нужно УВИДЕТЬ текстом, чтобы понять и запомнить: даты, цены, "
+        "важные цифры, названия компаний, мест, продуктов, имена, термины. Обычно одно на 5-8 секунд, повторы не бери. "
+        "Для каждого дай: phrase — номер фразы, word — слово ровно как во фразе, в момент которого показать, text — "
+        "крупный текст до 22 знаков («12 мая 1947», «70% выручки»), note — пояснение до 30 знаков только из сказанного "
+        "или пустая строка. Язык ролика, ничего не выдумывай. Если показывать нечего — пустой список. "
+        "Ответь JSON: {\"facts\": [{\"phrase\": 0, \"word\": \"...\", \"text\": \"...\", \"note\": \"...\"}]}.",
+        _scene(sents, [])["user"])
+    return clean_facts(data, sents)
+
+
+def clean_facts(data: dict, sents: list[dict]) -> list[list]:
+    ids, result = {s["i"] for s in sents}, []
+    for it in data.get("facts") if isinstance(data.get("facts"), list) else []:
+        if (isinstance(it, dict) and isinstance(it.get("phrase"), int) and it["phrase"] in ids
+                and isinstance(it.get("text"), str) and 0 < len(it["text"].strip()) <= 32):
+            result.append([it["phrase"], str(it.get("word") or "").strip(), it["text"].strip(),
+                           str(it.get("note") or "").strip()[:40]])
+    return result[:12]
+
+
+def cta_title(text: str) -> str:
+    data = ask_json(
+        "Придумай текст финального слайда ролика: призыв до 8 слов на языке ролика. Если автор сам к чему-то призывает, "
+        "возьми его призыв. Не обещай подарков, скидок и того, чего в речи нет. Ответь JSON: {\"cta\": \"...\"}.", text[:4000])
+    return str(data.get("cta") or "").strip()[:150]
+
+
+def slide_design(ref_path, text: str, W: int, H: int) -> dict | None:
+    """Пример слайда от клиента → описание такого же слайда с нашим текстом (рисует slides.render)."""
+    data = ask_json(
+        "Ты дизайнер. Клиент прислал картинку-пример слайда. Опиши такой же по стилю слайд для его ролика: повтори фон, "
+        "цвета, характер шрифта, расположение и размеры блоков, плашки и линии, но с новым текстом. Чужой текст, ники, "
+        "даты и контакты с примера не переноси. Координаты — доли кадра от 0 до 1, x и y — левый верхний угол блока.\n"
+        "bg.type: \"solid\", \"gradient\" (сверху вниз, два цвета) или \"video\" (размытый затемнённый кадр ролика — бери, "
+        "если на примере фоном фото или человек).\n"
+        "elements рисуются по порядку, до 12 штук:\n"
+        "- {\"type\": \"rect\", \"x\", \"y\", \"w\", \"h\", \"color\", \"radius\": 0-0.5};\n"
+        "- {\"type\": \"image\", \"from\": [x, y, w, h — какой кусок примера вырезать], \"x\", \"y\", \"w\", \"h\", \"radius\"} — только "
+        "логотип, товар или рисунок без текста поверх;\n"
+        "- {\"type\": \"text\", \"text\", \"x\", \"y\", \"w\", \"h\", \"color\", \"align\": \"left\"|\"center\"|\"right\", \"font\": "
+        + "|".join(f'\"{t}\"' for t in slides.FONT_FILES) + "}. Буквы подгоняются под рамку: крупный текст — высокая рамка.\n"
+        "Правила: текст клиента передай дословно (можно капсом и разбить на блоки, чтобы выделить слова размером или цветом), "
+        "своего не добавляй; текст контрастный к фону, блоки не налезают друг на друга; всё важное — между 0.08 и 0.82 по "
+        "высоте и с полями 0.06 по бокам. Ответь JSON: {\"bg\": {\"type\": \"...\", \"colors\": [\"#RRGGBB\"]}, \"elements\": [...]}.",
+        f"Кадр {W}×{H}. Текст клиента: {text}", images=[base64.b64encode(open(ref_path, "rb").read()).decode()],
+        model=OLLAMA_VISION_MODEL or OLLAMA_MODEL)
+    return slides.clean(data)
 
 
 def pick_music(tracks: list[str], sents: list[dict], frames: list) -> str | None:

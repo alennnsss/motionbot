@@ -14,9 +14,9 @@ from config import FONTS_DIR
 
 SUB_SIZES = {"S": 11, "M": 14, "L": 18, "XL": 22}  # размер при высоте кадра 288, дальше масштабируем
 ALIGN = {"bottom": 2, "center": 5, "top": 8}
-ANIMATIONS = ["pop", "karaoke", "boxword", "duo", "typewriter", "slide", "bounce", "blur", "fade", "none"]
+ANIMATIONS = ["pop", "karaoke", "duo", "typewriter", "slide", "bounce", "blur", "fade", "none"]
 ANIMATION_NAMES = {  # подписи для кнопок и картинки-примера
-    "pop": "💥 Выпрыгивают", "karaoke": "🎤 Караоке", "boxword": "🟦 Плашка на слове", "duo": "🔠 Акцент: большое слово",
+    "pop": "💥 Выпрыгивают", "karaoke": "🎤 Караоке", "duo": "🔠 Акцент: большое слово",
     "typewriter": "⌨️ По одному слову", "slide": "⬆️ Выезжают снизу", "bounce": "🏀 Пружинка", "blur": "🌫 Из размытия",
     "fade": "✨ Плавно", "none": "Без анимации",
 }
@@ -41,16 +41,8 @@ PRESETS = {
                                    sub_style="outline", sub_anim="slide", sub_words=3, sub_pos="bottom")),
     "neon": ("🌈 Неон", dict(sub_font="Rubik", sub_color="cyan", sub_hl_color="pink", sub_size="L",
                              sub_style="outline", sub_anim="karaoke", sub_words=3, sub_pos="center")),
-    "box": ("⬛ На плашке", dict(sub_font="Roboto", sub_color="white", sub_hl_color="yellow", sub_size="M",
-                                 sub_style="box", sub_anim="typewriter", sub_words=3, sub_pos="bottom")),
     "story": ("✍️ Рукописный", dict(sub_font="Caveat", sub_color="white", sub_hl_color="orange", sub_size="XL",
                                     sub_style="outline", sub_anim="pop", sub_words=3, sub_pos="bottom")),
-    "news": ("📰 Новости", dict(sub_font="Oswald", sub_color="yellow", sub_hl_color="white", sub_size="L",
-                                sub_style="box", sub_anim="none", sub_words=4, sub_pos="bottom")),
-    "itblog": ("💻 ИТ-блог", dict(sub_font="Montserrat", sub_color="white", sub_hl_color="blue", sub_size="M",
-                                 sub_style="outline", sub_anim="boxword", sub_words=3, sub_pos="bottom")),
-    "accent": ("🔠 Акцент", dict(sub_font="Montserrat", sub_color="white", sub_hl_color="blue", sub_size="L",
-                                sub_style="caps", sub_anim="duo", sub_words=2, sub_pos="center")),
     "premium": ("🤎 Премиум", dict(sub_font="Golos", sub_color="white", sub_hl_color="orange", sub_size="S",
                                   sub_style="outline", sub_anim="typewriter", sub_words=3, sub_pos="bottom")),
     "fun": ("🎉 Весёлый", dict(sub_font="Comfortaa", sub_color="white", sub_hl_color="pink", sub_size="L",
@@ -69,13 +61,10 @@ EMOTIONS = {
 EMOTION_NAMES = {"joy": "радость", "surprise": "удивление", "anger": "злость", "sad": "грусть", "love": "любовь"}
 
 
-def emotion_tags(emotion: str, offset_ms: int | None, scale: bool = True) -> str:
-    """Теги ASS для эмоционального слова. offset_ms — когда слово звучит от начала строки; None — уже прозвучало.
-    scale=False — только цвет (на плашке увеличенное слово ломает её форму)."""
+def emotion_tags(emotion: str, offset_ms: int | None) -> str:
+    """Теги ASS для эмоционального слова. offset_ms — когда слово звучит от начала строки; None — уже прозвучало."""
     color, steps = EMOTIONS[emotion]
     tags = "\\c" + ass_color(color)
-    if not scale:
-        return tags
     if offset_ms is None:  # слово уже было в прошлых кадрах строки — сразу конечный вид, без повтора анимации
         return tags + f"\\fscx{steps[-1][2]}\\fscy{steps[-1][2]}"
     return tags + "".join(f"\\t({offset_ms + a},{offset_ms + b},\\fscx{s}\\fscy{s})" for a, b, s in steps)
@@ -189,7 +178,7 @@ def apply_word_fixes(lines: list[list], replacements: list):
 
 
 def write_ass(path, lines: list[list], opt, W: int, H: int, keywords: dict | None = None,
-              hook_text: str = "", hook_dur: float = 2.5, cards: list | None = None) -> None:
+              hook_text: str = "", hook_dur: float = 2.5) -> None:
     """keywords: {(номер строки, номер слова): True или эмоция из EMOTIONS} — слова, которые красим акцентным
     цветом или анимируем по эмоции."""
     k = H / 288
@@ -204,13 +193,9 @@ def write_ass(path, lines: list[list], opt, W: int, H: int, keywords: dict | Non
     except ValueError:
         accent = "&H0000E0FF"
     font = styles.FONT_NAMES.get(opt.sub_font, "MB Montserrat")
-    outline_col = "&H00FFFFFF" if dark else "&H00000000"
-    if opt.sub_style == "box":
-        border = f"3,{6 * k:.0f},0"
-        outline_col = "&H00262626"  # непрозрачная: иначе на стыках слов видны тёмные полосы
-    else:  # без жёсткой обводки: размытый полупрозрачный ореол (см. \blur ниже), как в референсах
-        border = f"1,{1.8 * k:.1f},0"
-        outline_col = "&HB0FFFFFF" if dark else "&HA0000000"
+    # фона и размытого ореола нет: только тонкий контур по буквам, иначе белый текст пропадает на светлом кадре
+    border = f"1,{0.55 * k:.1f},0"
+    outline_col = "&H50FFFFFF" if dark else "&H50000000"
     bold = "0" if font.endswith(("Medium", "Light")) else "-1"  # у этих файлов своя толщина, синтетический bold портит
     spacing = f"{(0.8 if opt.sub_style == 'caps' else 0.3) * k:.1f}"  # капс с разрядкой смотрится дороже
     margin_v = 0 if opt.sub_pos == "center" else int(45 * k)
@@ -231,7 +216,6 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Default,{font},{size:.0f},{primary},{accent},{outline_col},&H90000000,{bold},0,0,0,100,100,{spacing},0,{border},{align},{int(18 * k)},{int(18 * k)},{margin_v},1
-Style: Box,{font},{size:.0f},{box_text},{box_text},{accent},&H00000000,{bold},0,0,0,100,100,0,0,3,{4 * k:.0f},0,{align},{int(18 * k)},{int(18 * k)},{margin_v},1
 Style: Plate,{font},{size:.0f},{box_text},{box_text},&H00000000,&H00000000,{bold},0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
 
 [Events]
@@ -257,7 +241,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         emotion = keywords.get((li, wi))
         if emotion in EMOTIONS:
             offset = None if w[0] < t0 - 0.05 else int((w[0] - t0) * 1000)
-            return "{" + emotion_tags(emotion, offset, opt.sub_style != "box") + "}" + text + "{\\c" + primary + "\\fscx100\\fscy100}"
+            return "{" + emotion_tags(emotion, offset) + "}" + text + "{\\c" + primary + "\\fscx100\\fscy100}"
         if current:
             return "{\\c" + accent + "}" + text + restore
         if (li, wi) in keywords:
@@ -284,19 +268,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         fs = fit_size(shown, font, size, avail, float(spacing), 1.35 if emo else 1.15)
         fs_tag = f"{{\\fs{fs:.0f}}}" if fs < size - 0.5 else ""
 
-        if anim in ("karaoke", "typewriter", "boxword") and len(line) > 1:
+        if anim in ("karaoke", "typewriter") and len(line) > 1:
             for wi, w in enumerate(line):
                 t0 = line_start if wi == 0 else w[0]
                 t1 = line[wi + 1][0] if wi + 1 < len(line) else line_end
                 if anim == "karaoke":
                     parts = [word_text(li, j, x, current=(j == wi), t0=t0, ahead=(j > wi)) for j, x in enumerate(line)]
-                elif anim == "typewriter":
+                else:
                     parts = [word_text(li, j, x, hidden=(j > wi), t0=t0) for j, x in enumerate(line)]
-                else:  # boxword: вся строка + второй слой, где видна только плашка под текущим словом
-                    parts = [word_text(li, j, x, t0=t0) for j, x in enumerate(line)]
-                    box = ["{\\alpha&H00&}" + _clean(x[2].upper() if caps else x[2]) + "{\\alpha&HFF&}" if j == wi
-                           else _clean(x[2].upper() if caps else x[2]) for j, x in enumerate(line)]
-                    events.append((t0, t1, "Box", fs_tag + "{\\alpha&HFF&}" + " ".join(box), 1))
                 events.append((t0, t1, "Default", fs_tag + " ".join(parts), 0))
             continue
 
@@ -310,7 +289,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             continue
 
         text = " ".join(word_text(li, j, x, t0=line_start) for j, x in enumerate(line))
-        if anim in ("karaoke", "boxword", "duo") and keywords.get((li, 0)) not in EMOTIONS:  # одно слово — подсвечиваем
+        if anim in ("karaoke", "duo") and keywords.get((li, 0)) not in EMOTIONS:  # одно слово — подсвечиваем
             text = "{\\c" + accent + "}" + text
             if anim == "duo":  # одно слово — сразу крупно, как вторая строка duo
                 big = _clean(line[0][2].upper().strip(".,!?:;…"))
@@ -318,17 +297,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 text = f"{{\\fnMB Oswald\\b1\\fsp0\\fs{big_fs:.0f}\\c{primary}}}" + big
         events.append((line_start, line_end, "Default", fs_tag + effects.get(anim, effects["pop"] if anim == "duo" else "") + text, 0))
 
-    # заголовок и инфо-карточки: сплошная скруглённая плашка цвета акцента, текст контрастный к ней
+    # заголовок: сплошная скруглённая плашка цвета акцента, текст контрастный к ней
     if hook_text:
         events += plate(0, hook_dur, hook_text.upper(), font, size * 0.9, accent, box_text, W, H * 0.1, 2)
-    for t0, t1, text in cards or []:
-        events += plate(t0, t1, text, font, size * 0.75, accent, box_text, W, H * 0.1, 2)
 
     with open(path, "w", encoding="utf-8") as f:
         f.write(head)
         for t0, t1, style, text, layer in events:
-            if style == "Default" and opt.sub_style != "box":  # плашку box не размываем
-                text = f"{{\\blur{1.6 * k:.1f}}}" + text  # обводка размыта в мягкий ореол-тень
             f.write(f"Dialogue: {layer},{_time(t0)},{_time(t1)},{style},,0,0,0,,{text}\n")
 
 

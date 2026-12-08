@@ -24,6 +24,7 @@ bot.main_menu(EditOptions())
 for text, field, value in [("поставь фото на весь экран", "photo_style", "full"),
                            ("раздели экран пополам", "photo_style", "top"),
                            ("фото на пол экрана", "photo_style", "top"),
+                           ("даты и названия крупно", "facts", True),
                            ("фото фоном за мной", "photo_mode", "background")]:
     o = EditOptions(photo_files=[["x.jpg", ""]])
     edits.apply_edits(text, o)

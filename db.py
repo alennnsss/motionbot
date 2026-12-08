@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from datetime import date, datetime, timedelta
 
@@ -223,10 +224,18 @@ def take_interrupted() -> list[sqlite3.Row]:
     return rows
 
 
-def finish_video(video_id: int, error: str | None = None, file_id: str | None = None):
-    conn.execute("UPDATE videos SET status = ?, error = ?, file_id = ? WHERE id = ?",
-                 ("error" if error else "done", error, file_id, video_id))
+def finish_video(video_id: int, error: str | None = None, file_id: str | None = None, options: str | None = None):
+    """options — настройки после монтажа: в них видно, что выбрал ИИ."""
+    conn.execute("UPDATE videos SET status = ?, error = ?, file_id = ?, options = COALESCE(?, options) WHERE id = ?",
+                 ("error" if error else "done", error, file_id, options, video_id))
     conn.commit()
+
+
+def last_options(user_id: int) -> dict:
+    """Настройки последнего готового ролика, для «Как в прошлом ролике»."""
+    row = conn.execute("SELECT options FROM videos WHERE user_id = ? AND status = 'done' ORDER BY id DESC LIMIT 1",
+                       (user_id,)).fetchone()
+    return json.loads(row["options"] or "{}") if row else {}
 
 
 def my_videos(user_id: int) -> list[sqlite3.Row]:

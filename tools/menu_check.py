@@ -136,9 +136,42 @@ async def main():
     assert await press(2, "go") == [] and not s.busy
     await press(2, "auto")
     assert s.busy and s.options.auto == "run" and bot.queue.get_nowait() is s
+    bot.queue.task_done()
     s.busy = False
     s.options.auto = "done"
     assert all(k.callback_data != "auto" for row in bot.main_menu(s.options).inline_keyboard for k in row)
+
+    # группы меню, шрифт → цвет, кнопка от старого вопроса ничего не меняет
+    s.options = bot.editor.EditOptions()
+    await press(2, "menu:pics")
+    await press(2, "opt:facts")
+    assert s.screen == "pics" and s.options.facts
+    await press(2, "menu:")
+    in_groups = {n for _, names in bot.GROUPS.values() for n in names}
+    assert in_groups == set(bot.LABELS) and all(hasattr(s.options, n) for n in in_groups)
+    await press(2, "opt:subtitles")
+    await press(2, "ans:sub_preset:0")
+    assert [q[0] for q in s.quiz[:2]] == ["sub_font", "sub_color"], [q[0] for q in s.quiz]
+    await press(2, "ans:sub_font:3")
+    await press(2, "ans:sub_font:5")  # второе нажатие на старую кнопку
+    assert s.options.sub_font == "Roboto" and s.quiz[0][0] == "sub_color"
+    await press(2, "ans:sub_color:1")
+    assert s.options.sub_color == "yellow"
+    s.stop_waiting()
+    s.options.max_len = 45
+    await press(2, "cycle:max_len")
+    assert s.options.max_len == 0
+    # слайд по примеру: ждём картинку, фон финального слайда уже не спрашиваем
+    async def fake_download(file_id, destination):
+        Path(destination).write_bytes(b"x")
+    object.__setattr__(bot.bot, "download", fake_download)
+    bot.photos.to_jpg = lambda raw, path: path.write_bytes(b"x")
+    await press(2, "opt:cta")
+    await press(2, "ans:cta_text:0")
+    await press(2, "ans:cta_ref:1")
+    assert s.awaiting_ref == "cta"
+    await say(2, photo=[PhotoSize(file_id="P", file_unique_id="p", width=1, height=1)])
+    assert s.options.cta_ref and not s.awaiting_ref and not s.quiz, s
 
     # готовый ролик сохраняется в «Мои ролики»
     s = bot.sessions[2]
@@ -148,6 +181,30 @@ async def main():
     await bot.handle_job(s)
     row = db.my_videos(2)[0]
     assert (row["id"], row["status"], row["file_id"]) == (s.video_id, "done", "DONE"), dict(row)
+    # стиль прошлого ролика повторяется, тексты и файлы — нет
+    new = bot.Session(2, 2, "f", 10, s.workdir)
+    bot.repeat_style(new)
+    assert new.options.sub_font == "Roboto" and new.options.facts and not new.options.cta_ref, new.options
+
+    # человек заблокировал бота: очередь живёт дальше, попытка вернулась
+    async def blocked(*a, **k):
+        raise RuntimeError("Forbidden: bot was blocked by the user")
+    real, bot.bot.session.make_request = bot.bot.session.make_request, blocked
+    db.get_user(5)
+    db.consume(5, "free")
+    dead = bot.Session(5, 5, "f", 5, Path(tempfile.mkdtemp()), charge="free", busy=True, video_id=db.add_video(5, 5, "{}", False))
+    bot.queue.put_nowait(dead)
+    task = asyncio.create_task(bot.worker())
+    await asyncio.wait_for(bot.queue.join(), 5)
+    assert not task.done() and not dead.busy and db.get_user(5)["free_used"] == 0
+    task.cancel()
+    bot.bot.session.make_request = real
+    for url in ("http://127.0.0.1:8080/", "http://localhost/", "file:///etc/passwd", "http://169.254.169.254/"):
+        try:
+            bot.website.check_public(url)
+            raise AssertionError(url)
+        except ValueError:
+            pass
     bot.shutil.rmtree(s.workdir)
     print("ok: меню, баланс, мои ролики, рефералы, поддержка")
 

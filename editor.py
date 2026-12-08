@@ -15,6 +15,7 @@ from pathlib import Path
 
 import ai
 import photos as photo_search
+import slides
 import styles
 import subs
 import terms
@@ -64,7 +65,7 @@ class EditOptions:
     sub_font: str = "Montserrat Medium"
     sub_size: str = "M"
     sub_pos: str = "bottom"
-    sub_style: str = "outline"  # outline / box / caps
+    sub_style: str = "outline"  # outline / caps
     sub_words: int = 3
     sub_anim: str = "karaoke"  # pop / karaoke / typewriter / fade / none
     sub_hl_color: str = "#6E8BFF"  # цвет подсветки текущего и ключевых слов
@@ -97,11 +98,14 @@ class EditOptions:
     autozoom: bool = False  # лёгкий наезд камеры на каждой второй фразе
     hook: bool = False  # заголовок на первые 2.5 сек
     hook_text: str = ""  # пусто = придумает ИИ или возьмём первую фразу
+    intro_ref: str = ""  # картинка-пример: вместо плашки с заголовком — слайд на весь экран в таком же стиле
     audio_clean: bool = False  # шумоподавление и выравнивание громкости
-    ai_plan: bool = False  # ИИ сам ставит перебивки и инфо-карточки по смыслу речи
+    ai_plan: bool = False  # ИИ сам ставит перебивки по смыслу речи
+    facts: bool = False  # дата, цена, важное название звучат — появляются крупной карточкой над человеком
     cta: bool = False  # завершающий слайд
-    cta_text: str = "Пиши «МОНТАЖ» в комментариях — отправим подарок"
+    cta_text: str = ""  # пусто = придумает ИИ
     cta_bg: str = "black"
+    cta_ref: str = ""  # картинка-пример финального слайда
     logo_file: str = ""  # логотип клиента на финальном слайде
     # слова-подсказки для распознавания (имена, названия): заполняет бот из словаря
     hotwords: str = ""
@@ -112,7 +116,8 @@ def run(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
         th = ["-threads", CPU_THREADS]
         cmd = [FFMPEG, "-filter_complex_threads", CPU_THREADS,
                *[y for x in cmd[1:-1] for y in ((*th, x) if x == "-i" else (x,))], *th, cmd[-1]]
-    result = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    # timeout: зависший на битом файле ffmpeg иначе остановил бы очередь для всех
+    result = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800)
     if result.returncode != 0:
         raise RuntimeError(f"ffmpeg ошибка:\n{result.stderr[-1500:]}")
     return result
@@ -121,6 +126,15 @@ def run(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
 def get_duration(path: Path) -> float:
     out = run([FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)])
     return float(out.stdout.strip())
+
+
+def shrink(path: Path, max_mb: float) -> Path:
+    """Ролик больше лимита Telegram — пережимаем под нужный размер, а не выбрасываем готовый монтаж."""
+    kbit = int(max_mb * 0.93 * 8192 / get_duration(path)) - 128
+    out = path.with_name("result_small.mp4")
+    run([FFMPEG, "-y", "-i", str(path), "-c:v", "libx264", "-preset", "veryfast", "-b:v", f"{kbit}k", "-maxrate", f"{kbit}k",
+         "-bufsize", f"{kbit * 2}k", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)])
+    return out
 
 
 def has_audio(path: Path) -> bool:
@@ -340,7 +354,7 @@ def smart_clip(base: Path, workdir: Path, opt: EditOptions, on_step, notes: list
     if cache.exists():
         clip = json.loads(cache.read_text())
     elif not ai.available():
-        notes.append("🤖 ИИ не запущен (Ollama), поэтому взял начало видео")
+        notes.append("🤖 ИИ сейчас недоступен, поэтому взял начало видео")
         return None
     else:
         on_step("🤖 ИИ выбирает лучший момент...")
@@ -360,7 +374,7 @@ def auto_photos(base: Path, workdir: Path, opt: EditOptions, on_step, notes: lis
     if not audio:
         return
     if not ai.available():
-        notes.append("🤖 Подобрать фото по смыслу может только ИИ (Ollama). Пришли фото или напиши, что найти.")
+        notes.append("🤖 Подобрать фото по смыслу может только ИИ, а он сейчас недоступен. Пришли фото или напиши, что найти.")
         return
     words = _cached_words(base, workdir, opt, on_step)
     on_step("🤖 ИИ подбирает фото по смыслу...")
@@ -387,8 +401,8 @@ def card_for(src: Path, workdir: Path, W: int, H: int, style: str, label: str) -
 
 
 def term_overlays(words: list, workdir: Path, opt: EditOptions, W: int, H: int, start: float, length: float,
-                  overlays: list, on_step, notes: list, use_ai: bool, show: float = 2.0) -> list:
-    """Картинки к словам: звучит «C++» — на 2 секунды появляется его логотип."""
+                  overlays: list, on_step, notes: list, use_ai: bool, cards: list, show: float = 2.0) -> list:
+    """Картинки к словам: звучит «C++» — на 2 секунды появляется его логотип. cards — даты и названия, они важнее."""
     if not words:
         notes.append("🧠 Картинки к словам не добавлены: в видео не распознана речь")
         return overlays
@@ -402,6 +416,8 @@ def term_overlays(words: list, workdir: Path, opt: EditOptions, W: int, H: int, 
         if a < 0 or a > length - 1:
             continue
         b = min(a + show, length)
+        if any(a < c[1] and c[0] < b for c in cards):
+            continue
         clash = [i for i, (_, x, y, _) in enumerate(result) if a < y + 0.1 and b > x - 0.1]
         if clash and all(i >= len(overlays) and a - result[i][1] >= 1.2 for i in clash):
             for i in clash:  # прошлая картинка к слову уже повисела секунду — убираем её раньше
@@ -546,9 +562,9 @@ def plan_frames(base: Path, sents: list[dict], workdir: Path, n: int = 8) -> lis
 
 # Хороший монтаж «говорящей головы»: основа для «ИИ смонтирует всё сам», ИИ меняет её под конкретный ролик
 AUTO_BASE = dict(cut_silence=True, remove_fillers=True, subtitles=True, sub_keywords=True, autozoom=True,
-                 audio_clean=True, hook=True, ai_plan=True, aspect="9:16", music=True, music_track="ai",
+                 audio_clean=True, hook=True, ai_plan=True, facts=True, aspect="9:16", music=True, music_track="ai",
                  sfx=True, sfx_track="ai")
-NEED_SPEECH = ["cut_silence", "remove_fillers", "subtitles", "sub_keywords", "autozoom", "ai_plan", "term_images", "max_len"]
+NEED_SPEECH = ["cut_silence", "remove_fillers", "subtitles", "sub_keywords", "autozoom", "ai_plan", "facts", "term_images", "max_len"]
 
 
 def phrases(words: list | None, start: float, end: float) -> list[dict]:
@@ -605,16 +621,62 @@ def ai_whooshes(workdir: Path, sents: list[dict], start: float, on_step) -> tupl
     return plan["track"], [max(s["start"] - start - 0.08, 0) for s in sents if s["i"] in plan["phrases"]]
 
 
+INTRO_SEC = 2.2  # слайд закрывает начало, голос уже звучит: пустая заставка без звука теряет зрителя
+
+
+def fact_cards(words: list, workdir: Path, opt: EditOptions, start: float, end: float, use_ai: bool, on_step, notes: list):
+    """Даты и названия из речи: [(начало, конец, текст, пояснение)] от начала куска, по порядку и без наложений."""
+    if not words or not use_ai:
+        notes.append("🗓 Даты и названия не показал: " + ("ИИ сейчас недоступен" if words else "в видео нет речи"))
+        return []
+    on_step("🗓 ИИ ищет даты и названия...")
+    sents = phrases(words, start, end)
+    by_id, result = {s["i"]: s for s in sents}, []
+    for i, word, text, note in ai_cached(workdir, "facts", json.dumps(sents, ensure_ascii=False),
+                                         lambda: ai.key_facts(sents), []):
+        s, stem = by_id[i], (word.lower().split() or [""])[0][:5]
+        t = next((w[0] for w in words if stem and s["start"] - 0.05 <= w[0] <= s["end"]
+                  and w[2].strip(" «\"(").lower().startswith(stem)), s["start"])
+        result.append((max(t - start, 0), min(t - start + 2.4, end - start), text, note))
+    result.sort()
+    # следующая карточка звучит раньше, чем ушла прошлая, — прошлую убираем раньше
+    return [(a, min(b, result[i + 1][0] - 0.05) if i + 1 < len(result) else b, text, note)
+            for i, (a, b, text, note) in enumerate(result)]
+
+
+def ref_slide(kind: str, ref: str, text: str, workdir: Path, W: int, H: int, base: Path, at: float, use_ai: bool,
+              on_step, notes: list) -> Path | None:
+    """Слайд в стиле примера клиента. None — не получилось, тогда editor ставит обычный."""
+    name = "начальный" if kind == "intro" else "финальный"
+    if not Path(ref).exists():
+        return None
+    design = None
+    if use_ai:
+        on_step(f"🎨 ИИ рисует {name} слайд по примеру...")
+        design = ai_cached(workdir, f"slide_{kind}", json.dumps([ref, text, W, H], ensure_ascii=False),
+                           lambda: ai.slide_design(ref, text, W, H), None)
+    if not design:
+        notes.append(f"🎨 Не получилось сделать {name} слайд по примеру, поставил обычный")
+        return None
+    frame = None
+    if design["bg"] == "video":
+        frame = workdir / f"slide_{kind}_frame.jpg"
+        run([FFMPEG, "-y", "-ss", f"{at:.2f}", "-i", str(base), "-frames:v", "1", "-q:v", "3", str(frame)])
+        frame = frame if frame.exists() else None
+    notes.append(f"🎨 По твоему примеру: {name} слайд")
+    return slides.render(design, workdir / f"slide_{kind}.png", W, H, Path(ref), frame)
+
+
 def ai_plan(workdir: Path, opt: EditOptions, words, start: float, end: float, use_ai: bool, on_step, notes: list,
             base: Path | None = None):
-    """План ИИ → перебивки [(файл, раскладка, начало, конец)] и карточки [(начало, конец, текст)], время от начала куска."""
+    """План ИИ → перебивки [(файл, раскладка, начало, конец)] и карточки [(начало, конец, текст, пояснение)], время от начала куска."""
     if not opt.ai_plan:
         return [], []
     if not words:
         notes.append("🎬 Монтаж по плану ИИ нужен звук с речью — его нет")
         return [], []
     if not use_ai:
-        notes.append("🤖 Монтаж по плану делает ИИ (Ollama), он не запущен")
+        notes.append("🤖 Монтаж по плану делает ИИ, он сейчас недоступен")
         return [], []
     sents = [s for s in ai.sentences(words) if start <= s["start"] < end]
     on_step("🤖 ИИ планирует монтаж...")
@@ -635,9 +697,9 @@ def ai_plan(workdir: Path, opt: EditOptions, words, start: float, end: float, us
         if found:
             a = max(s["start"] - start, 0)
             media.append((found[0], layout, a, min(a + 3.0, length)))
-    cards = [(max(by_id[i]["start"] - start, 0), min(max(by_id[i]["end"], by_id[i]["start"] + 2.0) - start, length), text)
+    cards = [(max(by_id[i]["start"] - start, 0), min(max(by_id[i]["end"], by_id[i]["start"] + 2.0) - start, length), text, "")
              for i, text in plan.get("cards", [])]
-    notes.append(f"🎬 План ИИ: перебивок {len(media)}, карточек {len(cards)}")
+    notes.append(f"🎬 План ИИ: перебивок {len(media)}" + ("" if opt.facts else f", карточек {len(cards)}"))
     return media, cards
 
 
@@ -656,8 +718,21 @@ def strip_emoji(text: str) -> str:
     return re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200d]", "", text).strip()
 
 
-def render_cta(workdir: Path, opt: EditOptions, W: int, H: int, fps: str) -> Path:
-    """Завершающий слайд на 3 секунды."""
+def slow_zoom(W: int, H: int, dur: float) -> str:
+    """Медленный наезд 100% → 104%, чтобы слайд не выглядел стоп-кадром."""
+    z = f"(1+0.04*t/{dur})"
+    return f"scale=w='trunc({W}*{z}/2)*2':h='trunc({H}*{z}/2)*2':eval=frame,crop={W}:{H},setsar=1"
+
+
+def render_cta(workdir: Path, opt: EditOptions, W: int, H: int, fps: str, text: str, slide: Path | None = None) -> Path:
+    """Завершающий слайд на 3 секунды. slide — уже нарисованная картинка по примеру клиента."""
+    if slide:
+        out = workdir / "cta.mp4"
+        run([FFMPEG, "-y", "-loop", "1", "-framerate", fps, "-t", "3", "-i", slide.name,
+             "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "3",
+             "-vf", f"{slow_zoom(W, H, 3)},fade=t=in:st=0:d=0.25,format=yuv420p", "-map", "0:v", "-map", "1:a",
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-c:a", "aac", "-b:a", "128k", out.name], cwd=workdir)
+        return out
     k = H / 288
     try:
         bg = styles.to_hex(opt.cta_bg)
@@ -667,7 +742,7 @@ def render_cta(workdir: Path, opt: EditOptions, W: int, H: int, fps: str) -> Pat
         bg, text_col = "#111111", "&H00FFFFFF"
     font = styles.FONT_NAMES.get(opt.sub_font, "MB Montserrat")
     ass = workdir / "cta.ass"
-    text = strip_emoji(opt.cta_text).replace("{", "(").replace("}", ")")
+    text = strip_emoji(text).replace("{", "(").replace("}", ")")
     ass.write_text(f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {W}
@@ -717,8 +792,8 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
 
     words = None
     need_words = audio and (opt.subtitles or opt.remove_fillers or opt.smart_cut or opt.sub_keywords
-                            or (opt.hook and not opt.hook_text) or opt.term_images or opt.ai_plan
-                            or (ai.available() and ((opt.music and opt.music_track == "ai")
+                            or (opt.hook and not opt.hook_text) or opt.term_images or opt.ai_plan or opt.facts
+                            or (ai.available() and ((opt.cta and not opt.cta_text) or (opt.music and opt.music_track == "ai")
                                                     or (opt.sfx and opt.sfx_track == "ai"))))
     if need_words:
         words = _cached_words(base, workdir, opt, on_step)
@@ -799,12 +874,24 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
                 hook_text = " ".join(clean_text(text, opt.replacements).split()[:6])
         if hook_text:
             notes.append(f"🪝 Заголовок: {hook_text}")
+    intro = (ref_slide("intro", opt.intro_ref, strip_emoji(hook_text), workdir, W, H, base, start + length / 3, use_ai, on_step, notes)
+             if opt.intro_ref and hook_text else None)
+    cta_text = strip_emoji(opt.cta_text)
+    if opt.cta and not cta_text:
+        text = "".join(w[2] for w in words or [] if start <= w[0] < end)
+        if use_ai and text:
+            cta_text = strip_emoji(ai_cached(workdir, "cta", text, lambda: ai.cta_title(text), ""))
+        cta_text = cta_text or "Подписывайся, дальше ещё интереснее"
+    cta_slide = (ref_slide("cta", opt.cta_ref, cta_text, workdir, W, H, base, start + length / 2, use_ai, on_step, notes)
+                 if opt.cta and opt.cta_ref else None)
     plan_media, cards = ai_plan(workdir, opt, words, start, end, use_ai, on_step, notes, base)
-    use_ass = bool(lines or hook_text or cards)
+    if opt.facts:  # свои карточки полнее, чем 1-3 из плана перебивок
+        cards = fact_cards(words, workdir, opt, start, end, use_ai, on_step, notes)
+    use_ass = bool(lines or (hook_text and not intro))
     if use_ass:
         if not has_subtitles_filter():
             raise RuntimeError("В ffmpeg нет фильтра subtitles (нужен libass). На macOS: brew install ffmpeg-full")
-        subs.write_ass(workdir / "subs.ass", lines, opt, W, H, keywords, hook_text, cards=cards)
+        subs.write_ass(workdir / "subs.ass", lines, opt, W, H, keywords, "" if intro else hook_text)
 
     # --- фото ---
     if opt.photos and opt.photo_source == "auto" and not opt.photo_files:
@@ -863,9 +950,22 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         else:
             overlays.append((card_for(p, workdir, W, H, "full" if layout == "behind" else layout, ""), a, b, layout))
     if opt.term_images:
-        overlays = term_overlays(words or [], workdir, opt, W, H, start, length, overlays, on_step, notes, use_ai)
+        overlays = term_overlays(words or [], workdir, opt, W, H, start, length, overlays, on_step, notes, use_ai, cards)
     busy = [(a, b) for _, a, b, _ in overlays] + [(m[2], m[3]) for m in media]
     media += [m for m in plan_media if not any(a < m[3] and m[2] < b for a, b in busy)]  # перебивки ИИ — без наложений
+
+    # карточки с датами — не под заголовком и не поверх другой картинки сверху (поверх фото на весь экран можно)
+    taken = [(a, b) for _, a, b, lay in overlays if lay != "full"] + [(m[2], m[3]) for m in media if m[1] != "full"]
+    hook_end = (INTRO_SEC if intro else 2.5) if hook_text else 0
+    facts = []
+    for a, b, text, note in cards:
+        a = max(a, hook_end)  # дата прозвучала под заголовком — покажем сразу после него
+        if b - a >= 0.8 and not any(a < y and x < b for x, y in taken):
+            facts.append((a, b, slides.fact_card(workdir / f"fact_{len(facts)}.png", W, H, strip_emoji(text), strip_emoji(note),
+                                                 opt.sub_font)))
+            taken.append((a, b))
+    if opt.facts and facts:
+        notes.append(f"🗓 Даты и названия: {len(facts)}")
 
     # человек поверх фото «за человеком» и карточек: фото не закрывают лицо
     matte = [(a, b) for _, a, b, lay in overlays if lay in ("behind", "card")] + \
@@ -893,6 +993,8 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     # картинка приходит в ffmpeg только на время своего показа (быстрее, чем крутить её весь ролик)
     overlay_inputs = [(add_image(card, b - a + 0.1), a, b, lay) for card, a, b, lay in overlays]
     media_inputs = [add_image(m[0]) for m in media]
+    fact_inputs = [add_image(path, b - a + 0.1) for a, b, path in facts]
+    intro_input = add_image(intro, INTRO_SEC + 0.1) if intro else None
     emoji_inputs = [add_image(e[0]) for e in emoji_events]
     music_idx = None
     if music:
@@ -909,7 +1011,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     shown = [a for a, _ in busy] + [m[2] for m in media if (m[2], m[3]) not in busy]
     shown += [t for t in accents if all(abs(t - a) > 1.5 for a in shown)]  # не два вжуха подряд
     for path, times, k in ((whoosh, sorted(shown), 1),
-                           (pop, ([0.0] if hook_text else []) + [c[0] for c in cards], 0.6)):
+                           (pop, ([0.0] if hook_text else []) + [f[0] for f in facts], 0.6)):
         if path and times:
             peak = sfx_peak(path)  # звук бьёт сильнее всего в момент появления, а не раньше
             inputs += ["-i", str(path.resolve())]
@@ -938,7 +1040,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
             vf += zoom
             notes.append("🔍 Автозум на фразах")
     last = None
-    if overlay_inputs or media_inputs or emoji_inputs or mask_idx is not None:
+    if overlay_inputs or media_inputs or emoji_inputs or fact_inputs or mask_idx is not None:
         vf += "[base]"
         last = "base"
     if mask_idx is not None:  # копия кадра, где видно только человека (маска проходит тот же зум, что и кадр)
@@ -996,6 +1098,13 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         on = "+".join(f"between(t,{a:.2f},{b:.2f})" for a, b in matte)
         vf += f";[{last}][person]overlay=0:0:enable='{on}'[pm]"
         last = "pm"
+    for j, (idx, (a, b, _)) in enumerate(zip(fact_inputs, facts)):  # поверх человека: текст должен читаться целиком
+        T = f"(t-{a:.2f})"
+        s = f"if(lt({T},0.12),0.6+0.46*{T}/0.12,if(lt({T},0.22),1.06-0.06*({T}-0.12)/0.1,1))"
+        vf += (f";[{idx}:v]setpts=PTS-STARTPTS+{a:.2f}/TB,format=rgba,fade=t=in:st={a:.2f}:d=0.1:alpha=1,"
+               f"fade=t=out:st={max(b - 0.15, a):.2f}:d=0.15:alpha=1,scale=w='trunc(iw*{s}/2)*2':h=-2:eval=frame[f{j}];"
+               f"[{last}][f{j}]overlay=(W-w)/2:H*0.07:enable='between(t,{a:.2f},{b:.2f})'[of{j}]")
+        last = f"of{j}"
     if emoji_inputs:
         esize = int(H * 0.075)
         ex, ey = subs.emoji_position(opt, W, H, esize)
@@ -1009,6 +1118,10 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     if use_ass:
         fonts_dir = os.path.relpath(FONTS_DIR, workdir).replace("\\", "/")  # относительный путь: без проблем с C: на Windows
         vf += f",subtitles=subs.ass:fontsdir={fonts_dir}"
+    if intro_input is not None:  # после субтитров: слайд закрывает весь кадр
+        vf += (f"[under];[{intro_input}:v]{slow_zoom(W, H, INTRO_SEC)},format=rgba,"
+               f"fade=t=out:st={INTRO_SEC - 0.25:.2f}:d=0.25:alpha=1[intro];"
+               f"[under][intro]overlay=0:0:enable='lt(t,{INTRO_SEC})'")
     if opt.fades:
         vf += f",fade=t=in:st=0:d=0.5,fade=t=out:st={max(length - 0.5, 0):.2f}:d=0.5"
     vf += ",setsar=1,format=yuv420p[v]"
@@ -1059,7 +1172,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
 
     if opt.cta:
         on_step("🎬 Добавляю финальный слайд...")
-        cta = render_cta(workdir, opt, W, H, "30")
+        cta = render_cta(workdir, opt, W, H, "30", cta_text, cta_slide)
         run([FFMPEG, "-y", "-i", main_out.name, "-i", cta.name, "-filter_complex",
              "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v][a]", "-map", "[v]", "-map", "[a]",
              "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-c:a", "aac", "-b:a", "128k",

@@ -1,7 +1,9 @@
 """Ссылка на сайт → текст, картинки и факты для ролика (название, преимущества, цены, контакты, призыв)."""
 
+import ipaddress
 import logging
 import re
+import socket
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
@@ -49,10 +51,31 @@ class _Parser(HTMLParser):
             self.text.append(data.strip())
 
 
+def check_public(url: str):
+    """Ссылку присылает кто угодно: не даём через бота читать внутренние адреса сервера.
+    shortcut: имя резолвится ещё раз при запросе (DNS rebinding), закрывать, если рядом появятся сервисы без пароля."""
+    u = urllib.parse.urlparse(url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise ValueError("это не ссылка на сайт")
+    for info in socket.getaddrinfo(u.hostname, None):
+        if not ipaddress.ip_address(info[4][0].split("%")[0]).is_global:
+            raise ValueError("этот адрес недоступен")
+
+
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        check_public(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open(url: str):
+    check_public(url)
+    return urllib.request.build_opener(_SafeRedirect).open(urllib.request.Request(url, headers=HEADERS), timeout=20)
+
+
 def read_site(url: str) -> dict:
     """Скачивает страницу. Возвращает {title, description, text, images, phones}."""
-    req = urllib.request.Request(url, headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=20) as r:
+    with _open(url) as r:
         html = r.read(3_000_000).decode(r.headers.get_content_charset() or "utf-8", errors="replace")
     p = _Parser()
     p.feed(html)
@@ -80,8 +103,7 @@ def download_images(urls: list[str], dest: Path, limit: int = 3) -> list[Path]:
             break
         raw, out = dest / f"site_raw_{i}", dest / f"site_{i}.jpg"
         try:
-            req = urllib.request.Request(url, headers=HEADERS)
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with _open(url) as r:
                 raw.write_bytes(r.read(10_000_000))
             photos.to_jpg(raw, out)
             if out.stat().st_size > 15_000:  # совсем маленькие картинки — это иконки

@@ -68,11 +68,18 @@ class Session:
     awaiting_music: bool = False  # ждём ссылку или аудиофайл
     awaiting_photos: str = ""  # "user" — ждём фото от клиента, "web" — ждём, что искать
     awaiting_color: bool = False  # ждём свой цвет субтитров (HEX)
+    awaiting_ref: str = ""  # "intro" / "cta" — ждём картинку-пример слайда
+    screen: str = ""  # открытая группа меню (ключ GROUPS), пусто = главный экран
     awaiting_text: str = ""  # "hook" / "cta" — ждём свой текст заголовка или финального слайда
     charge: str = ""  # что списали за видео (db.check_quota), чтобы вернуть при ошибке
     has_result: bool = False  # ролик уже был готов, дальше идут правки
     busy: bool = False
     video_id: int = 0
+
+    def stop_waiting(self):
+        """Выходим из всех вопросов на главный экран."""
+        self.quiz, self.awaiting_music, self.awaiting_color = [], False, False
+        self.awaiting_photos = self.awaiting_text = self.awaiting_ref = self.screen = ""
 
 
 sessions: dict[int, Session] = {}
@@ -82,31 +89,33 @@ queue: asyncio.Queue[Session] = asyncio.Queue()
 # ---------- Опрос: вопросы, которые задаём после включения опции ----------
 
 CTA_TEXTS = [
-    "Пиши «МОНТАЖ» в комментариях — отправим подарок",
     "Подписывайся, дальше ещё интереснее",
     "Ссылка в профиле",
     "Пиши «ХОЧУ» в директ",
 ]
 PHOTO_STYLE_Q = ("photo_style", "🖼 Как показывать картинки поверх видео?",
                  [("🃏 Карточка сверху", "card"), ("⬆️ Верхняя половина кадра", "top"), ("🖥 На весь экран", "full")])
-SUB_DETAILS = {"sub_color", "sub_font", "sub_size", "sub_pos", "sub_style", "sub_anim", "sub_hl_color", "sub_words"}
+SUB_DETAILS = {"sub_size",  # решает готовый стиль; шрифт и цвет спрашиваем всегда
+               "sub_pos", "sub_style", "sub_anim", "sub_hl_color", "sub_words"}
+
+
+COLOR_Q = ("sub_color", "🎨 А какого цвета буквы? Пример на картинке. «Пропустить» — оставить цвет стиля.",
+           [(f"{i}. {name}", key) for i, (name, key, _) in enumerate(styles.COLORS, 1)] + [("🎨 Свой цвет", "custom")],
+           PREVIEWS_DIR / "colors.png")
 
 
 def subtitle_details() -> list:
-    """Вопросы для ручной настройки субтитров (если не выбран готовый стиль)."""
+    """Шрифт, потом цвет, потом детали для ручной настройки (их не спрашиваем, если выбран готовый стиль)."""
     return [
-        ("sub_color", "💬 Какого цвета субтитры? Пример на картинке.",
-         [(f"{i}. {name}", key) for i, (name, key, _) in enumerate(styles.COLORS, 1)] + [("🎨 Свой цвет", "custom")],
-         PREVIEWS_DIR / "colors.png"),
-        ("sub_font", "🔤 Какой шрифт? Пример на картинке.",
+        ("sub_font", "🔤 Какой шрифт? Пример на картинке. «Пропустить» — оставить шрифт стиля.",
          [(f"{i}. {title}", title) for i, (title, _, _) in enumerate(styles.FONTS, 1)],
          PREVIEWS_DIR / "fonts.png"),
+        COLOR_Q,
         ("sub_size", "🔠 Какой размер текста?",
          [("Маленький", "S"), ("Средний", "M"), ("Большой", "L"), ("Огромный", "XL")]),
         ("sub_pos", "📍 Где разместить субтитры?",
          [("⬇️ Снизу", "bottom"), ("⏺ По центру", "center"), ("⬆️ Сверху", "top")]),
-        ("sub_style", "🎨 Какой стиль?",
-         [("С обводкой", "outline"), ("На тёмной плашке", "box"), ("КАПСОМ", "caps")]),
+        ("sub_style", "🔡 Какие буквы?", [("Обычные", "outline"), ("КАПСОМ", "caps")]),
         ("sub_anim", "🎬 Как появляются слова? Все варианты на видео.",
          [(f"{i}. {subs.ANIMATION_NAMES[a]}", a) for i, a in enumerate(subs.ANIMATIONS, 1)],
          PREVIEWS_DIR / "animations.mp4"),
@@ -134,11 +143,14 @@ def questions_for(option: str) -> list:
         return [PHOTO_STYLE_Q]
     if option == "hook":
         return [("hook_text", "🪝 Заголовок на первые 2 секунды цепляет зрителя, чтобы он не пролистал. Какой поставить?",
-                 [("🤖 Придумай сам", ""), ("✍️ Напишу свой", "custom")])]
+                 [("🤖 Придумай сам", ""), ("✍️ Напишу свой", "custom")]),
+                ("intro_ref", "🎬 Как показать заголовок?",
+                 [("🏷 Плашкой поверх видео", ""), ("🖼 Слайдом как на моём фото", "custom")])]
     if option == "cta":
         return [
             ("cta_text", "🎬 Что написать на финальном слайде?\n\nЛоготип: пришли картинку с подписью «лого» — поставлю над текстом.",
-             [(t, t) for t in CTA_TEXTS] + [("✍️ Свой текст", "custom")]),
+             [("🤖 Придумай по ролику", "")] + [(t, t) for t in CTA_TEXTS] + [("✍️ Свой текст", "custom")]),
+            ("cta_ref", "🖼 Как оформить слайд?", [("🎨 Текст на цветном фоне", ""), ("🖼 Как на моём фото", "custom")]),
             ("cta_bg", "🎨 Цвет фона слайда?",
              [("⚫ Чёрный", "black"), ("⚪ Белый", "white"), ("🟡 Жёлтый", "yellow"), ("🔵 Синий", "blue"),
               ("🟣 Фиолетовый", "purple"), ("🔴 Красный", "red")]),
@@ -194,41 +206,59 @@ def onoff(flag: bool) -> str:
     return "✅" if flag else "▫️"
 
 
-def main_menu(o: editor.EditOptions) -> InlineKeyboardMarkup:
+# Меню: на первом экране только главное, остальное по группам
+LABELS = {
+    "music": "🎵 Музыка", "sfx": "💨 Звуковые эффекты (вжухи)", "audio_clean": "🎙 Чистый звук",
+    "ai_plan": "🎬 Перебивки по смыслу (ИИ)", "facts": "🗓 Даты и названия крупно (ИИ)",
+    "term_images": "🧠 Картинки к словам (Python, Алматы…)", "photos": "🖼 Мои фото или поиск",
+    "hook": "🪝 Заголовок или начальный слайд", "cta": "🏁 Финальный слайд", "fades": "✨ Плавное начало и конец",
+    "cut_silence": "✂️ Убрать паузы", "remove_fillers": "🧹 Убрать «э-э», «ну»", "smart_cut": "🤖 Оставить лучший момент",
+    "autozoom": "🔍 Автозум", "color": "🎨 Цветокоррекция",
+}
+GROUPS = {
+    "sound": ("🎵 Звук", ["music", "sfx", "audio_clean"]),
+    "pics": ("🖼 Картинки", ["ai_plan", "facts", "term_images", "photos"]),
+    "slides": ("🎬 Начало и конец", ["hook", "cta", "fades"]),
+    "clean": ("✂️ Чистка и кадр", ["cut_silence", "remove_fillers", "smart_cut", "autozoom", "color"]),
+}
+
+
+def group_button(o: editor.EditOptions, key: str) -> InlineKeyboardButton:
+    title, names = GROUPS[key]
+    on = sum(bool(getattr(o, n)) for n in names)
+    return b(text=f"{title} ✅ {on}" if on else f"{title} ›", callback_data=f"menu:{key}")
+
+
+def group_menu(o: editor.EditOptions, key: str) -> InlineKeyboardMarkup:
+    rows = [[b(text=f"{onoff(getattr(o, n))} {LABELS[n]}", callback_data=f"opt:{n}")] for n in GROUPS[key][1]]
+    return InlineKeyboardMarkup(inline_keyboard=[*rows, [b(text="← Назад", callback_data="menu:")]])
+
+
+def main_menu(o: editor.EditOptions, again: bool = False) -> InlineKeyboardMarkup:
+    """again — есть прошлый ролик, можно повторить его стиль."""
     aspect = "оригинал" if o.aspect == "orig" else o.aspect
     length = f"до {o.max_len} сек" if o.max_len else "полностью"
-    auto = [] if o.auto == "done" else [[b(text="🤖 ИИ смонтирует всё сам", callback_data="auto", style="primary")]]
+    fast = [] if o.auto == "done" else [[b(text="🤖 ИИ смонтирует всё сам", callback_data="auto", style="primary")]]
+    if again:
+        fast.append([b(text="🔁 Как в прошлом ролике", callback_data="again")])
     return InlineKeyboardMarkup(inline_keyboard=[
-        *auto,
-        [b(text=f"{onoff(o.cut_silence)} Убрать паузы", callback_data="opt:cut_silence"),
-         b(text=f"{onoff(o.subtitles)} Субтитры", callback_data="opt:subtitles")],
-        [b(text=f"{onoff(o.music)} Музыка", callback_data="opt:music"),
-         b(text=f"{onoff(o.fades)} Плавные переходы", callback_data="opt:fades")],
-        [b(text=f"{onoff(o.color)} Цветокоррекция", callback_data="opt:color"),
-         b(text=f"{onoff(o.photos)} Фото", callback_data="opt:photos")],
+        *fast,
+        [b(text=f"{onoff(o.subtitles)} 💬 Субтитры", callback_data="opt:subtitles"), group_button(o, "sound")],
+        [group_button(o, "pics"), group_button(o, "slides")],
+        [group_button(o, "clean")],
         [b(text=f"📐 Формат: {aspect}", callback_data="cycle:aspect"),
          b(text=f"⏱ Длина: {length}", callback_data="cycle:max_len")],
-        [b(text=f"{onoff(o.remove_fillers)} Убрать «э-э», «ну»", callback_data="opt:remove_fillers"),
-         b(text=f"{onoff(o.autozoom)} Автозум", callback_data="opt:autozoom")],
-        [b(text=f"{onoff(o.hook)} Заголовок в начале", callback_data="opt:hook"),
-         b(text=f"{onoff(o.audio_clean)} Чистый звук", callback_data="opt:audio_clean")],
-        [b(text=f"{onoff(o.ai_plan)} 🎬 Монтаж как у агентства (ИИ)", callback_data="opt:ai_plan")],
-        [b(text=f"{onoff(o.cta)} Финальный слайд", callback_data="opt:cta"),
-         b(text=f"{onoff(o.smart_cut)} 🤖 Лучший момент", callback_data="opt:smart_cut")],
-        [b(text=f"{onoff(o.term_images)} 🧠 Картинки к словам (C++, Python, Алматы…)", callback_data="opt:term_images")],
-        [b(text=f"{onoff(o.sfx)} 💨 Звуковые эффекты (вжухи)", callback_data="opt:sfx")],
-        [b(text="▶️ Начать монтаж", callback_data="go"),
-         b(text="✖️ Отмена", callback_data="cancel")],
+        [b(text="▶️ Начать монтаж", callback_data="go"), b(text="✖️ Отмена", callback_data="cancel")],
     ])
 
 
 CYCLES = {"aspect": editor.ASPECTS, "max_len": editor.LENGTHS}
-MENU_TEXT = ("🤖 Не хочешь выбирать? Нажми «ИИ смонтирует всё сам»: он посмотрит видео, подберёт стиль, музыку и "
-             "вжухи и сразу начнёт монтаж.\n\n"
-             "✍️ Опиши своими словами, каким хочешь ролик, например: «реклама кофейни, динамично, субтитры "
-             "по одному слову, в конце призыв прийти» — я настрою и задам пару вопросов.\n\n"
-             "Или отметь вручную, что сделать с видео (✅ = включено), и нажми «Начать монтаж».\n\n"
-             "🔗 Есть сайт? Пришли ссылку — возьму с него название, преимущества, контакты и фото для ролика.")
+MENU_TEXT = ("🤖 Самый быстрый путь — «ИИ смонтирует всё сам»: он посмотрит видео, подберёт стиль, музыку и вжухи и сразу "
+             "начнёт монтаж.\n\n"
+             "✍️ Или опиши ролик своими словами: «реклама кофейни, динамично, в конце призыв прийти».\n"
+             "⚙️ Или выбери сам кнопками ниже.\n\n"
+             "🔗 Есть сайт? Пришли ссылку — возьму с него название, преимущества и фото.")
+REF_NAMES = {"intro": "начального", "cta": "финального"}
 
 
 def render(s: Session) -> tuple[str, InlineKeyboardMarkup]:
@@ -246,6 +276,10 @@ def render(s: Session) -> tuple[str, InlineKeyboardMarkup]:
     if s.awaiting_music:
         return ("🔗 Пришли ссылку на звук (TikTok, YouTube, SoundCloud, Instagram) или отправь аудиофайл.",
                 InlineKeyboardMarkup(inline_keyboard=[[b(text="← Выбрать из наших треков", callback_data="music_back")]]))
+    if s.awaiting_ref:
+        return (f"🖼 Пришли картинку — пример {REF_NAMES[s.awaiting_ref]} слайда: скриншот чужого ролика, обложку или свой "
+                "макет. ИИ сделает слайд в таком же стиле с твоим текстом.",
+                InlineKeyboardMarkup(inline_keyboard=[[b(text="← Без примера", callback_data="ref_cancel")]]))
     if s.awaiting_text:
         what = "заголовок (до 6 слов)" if s.awaiting_text == "hook" else "текст финального слайда"
         return (f"✍️ Напиши {what} одним сообщением.",
@@ -255,15 +289,17 @@ def render(s: Session) -> tuple[str, InlineKeyboardMarkup]:
                 InlineKeyboardMarkup(inline_keyboard=[[b(text="← Назад к цветам", callback_data="color_back")]]))
     if s.quiz:
         question, answers = s.quiz[0][1], s.quiz[0][2]
-        buttons = [b(text=label, callback_data=f"ans:{i}") for i, (label, _) in enumerate(answers)]
+        buttons = [b(text=label, callback_data=f"ans:{s.quiz[0][0]}:{i}") for i, (label, _) in enumerate(answers)]
         rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
         if s.quiz[0][0] == "music_track":
             rows.insert(0, [b(text="🎧 Сначала послушать треки", callback_data="listen_music")])
         if s.quiz[0][0] == "sfx_track":
             rows.insert(0, [b(text="🎧 Сначала послушать звуки", callback_data="listen_sfx")])
-        rows.append([b(text="Пропустить ➡️", callback_data="ans:skip")])
+        rows.append([b(text="Пропустить ➡️", callback_data=f"ans:{s.quiz[0][0]}:skip")])
         return question, InlineKeyboardMarkup(inline_keyboard=rows)
-    return MENU_TEXT, main_menu(s.options)
+    if s.screen:
+        return f"{GROUPS[s.screen][0]}: что включить? ✅ = включено.", group_menu(s.options, s.screen)
+    return MENU_TEXT, main_menu(s.options, bool(db.last_options(s.user_id)) and not s.has_result)
 
 
 def result_keyboard() -> InlineKeyboardMarkup:
@@ -276,7 +312,7 @@ def result_keyboard() -> InlineKeyboardMarkup:
 
 def preview_for(s: Session) -> Path | None:
     """Картинка-пример к текущему вопросу (шрифты, цвета)."""
-    if s.quiz and not (s.awaiting_color or s.awaiting_music or s.awaiting_photos or s.awaiting_text) and len(s.quiz[0]) > 3:
+    if s.quiz and not (s.awaiting_color or s.awaiting_music or s.awaiting_photos or s.awaiting_text or s.awaiting_ref) and len(s.quiz[0]) > 3:
         return s.quiz[0][3]
     return None
 
@@ -382,19 +418,12 @@ async def cmd_start(message: Message, command: CommandObject):
     if ref:
         db.set_referrer(message.from_user.id, int(ref.group(1)))
     await message.answer(
-        "Привет! Я монтирую короткие видео для Reels, TikTok и Shorts.\n\n"
-        "Просто отправь мне видео (до 5 минут), выбери, что сделать, и я пришлю готовый ролик:\n"
-        "✂️ уберу паузы и тишину\n"
-        "💬 добавлю субтитры (русский и казахский)\n"
-        "📐 сделаю вертикальный формат 9:16\n"
-        "🎵 добавлю музыку (нашу или твою по ссылке), 🎨 цвет, ✨ плавное начало и конец\n\n"
-        "🖼 добавлю фото (твои или найду в интернете) поверх видео или фоном за тобой\n"
-        "✨ анимированные субтитры (10 анимаций), 11 готовых стилей, эмодзи\n"
-        "🧠 сам покажу картинку, когда ты говоришь «C++», «Python», «Алматы»\n"
-        "🪝 заголовок в начале, 🎬 финальный слайд «Пиши МОНТАЖ…», 🧹 уберу «э-э» и «ну»\n"
-        "🔗 пришли ссылку на сайт — возьму с него информацию для ролика\n"
-        "📝 напишу описание и хэштеги\n\n"
-        "А потом можно просто написать правки: «субтитры больше», «убери музыку», «обрежь первые 3 сек».\n\n"
+        "Привет! Я монтирую короткие видео для Reels, TikTok и Shorts на русском и казахском.\n\n"
+        "1️⃣ Отправь видео до 5 минут\n"
+        "2️⃣ Нажми «🤖 ИИ смонтирует всё сам» или выбери настройки\n"
+        "3️⃣ Получи ролик и пиши правки обычными словами: «субтитры больше», «убери музыку»\n\n"
+        "Умею: субтитры, вырезать паузы и «э-э», музыку и вжухи, перебивки и фото, карточки с датами и названиями, "
+        "начальный и финальный слайд в стиле твоего примера, описание с хэштегами.\n\n"
         "Словарь имён для субтитров: /words\nВсё остальное — в меню внизу 👇",
         reply_markup=MENU,
     )
@@ -540,6 +569,21 @@ def new_workdir() -> Path:
     return path
 
 
+async def download_video(file_id: str, dst: Path):
+    """Сначала во временный файл: оборванная загрузка не должна сойти за готовое видео при повторе."""
+    part = dst.with_suffix(".part")
+    await bot.download(file_id, destination=part)
+    part.rename(dst)
+
+
+def drop_old_sessions(hours: int = 24):
+    """Папки роликов, к которым сутки не возвращались: иначе диск сервера со временем заполнится."""
+    for user_id, s in list(sessions.items()):
+        if not s.busy and s.workdir.exists() and time.time() - s.workdir.stat().st_mtime > hours * 3600:
+            shutil.rmtree(s.workdir, ignore_errors=True)
+            del sessions[user_id]
+
+
 @dp.message(F.video | (F.document & F.document.mime_type.startswith("video/")))
 async def on_video(message: Message):
     media = message.video or message.document
@@ -567,21 +611,40 @@ async def on_video(message: Message):
         await send_screen(old)
         return
 
+    if old and old.busy:
+        await message.answer("Подожди, я ещё монтирую прошлое видео 🙂")
+        return
     duration = float(getattr(media, "duration", 0) or 0)
+    workdir = None
+    if not duration:  # видео файлом: Telegram не сообщает длину, без неё лимит тарифа не проверить
+        workdir = new_workdir()
+        try:
+            await download_video(media.file_id, workdir / "input.mp4")
+            duration = await asyncio.to_thread(editor.get_duration, workdir / "input.mp4")
+        except Exception as e:
+            log.warning("Видео не открылось: %s", e)
+            shutil.rmtree(workdir, ignore_errors=True)
+            await message.answer("😔 Не смог открыть этот файл. Отправь его как видео, а не файлом.")
+            return
     ok, reason, _ = db.check_quota(message.from_user.id, duration)
     if not ok:
+        if workdir:
+            shutil.rmtree(workdir, ignore_errors=True)
         await message.answer(reason)
         return
 
     old = sessions.get(message.from_user.id)
     if old and old.busy:
+        if workdir:
+            shutil.rmtree(workdir, ignore_errors=True)
         await message.answer("Подожди, я ещё монтирую прошлое видео 🙂")
         return
     if old:
         shutil.rmtree(old.workdir, ignore_errors=True)
+    drop_old_sessions()
 
     s = Session(user_id=message.from_user.id, chat_id=message.chat.id, file_id=media.file_id,
-                duration=duration, workdir=new_workdir())
+                duration=duration, workdir=workdir or new_workdir())
     sessions[s.user_id] = s
     await send_screen(s)
 
@@ -604,13 +667,13 @@ async def on_option(call: CallbackQuery):
             s.quiz = questions_for(name)  # включили опцию — задаём вопросы
         if name == "smart_cut" and o.smart_cut and not o.max_len:
             o.max_len = 60  # лучший момент имеет смысл только с ограничением длины
-        if name == "ai_plan" and o.ai_plan and not ai.available():
-            await call.answer("ИИ (Ollama) не запущен на компьютере, без него перебивки по смыслу не поставлю.", show_alert=True)
+        if name in ("ai_plan", "facts") and getattr(o, name) and not ai.available():
+            await call.answer("ИИ сейчас недоступен, без него это не сработает.", show_alert=True)
         if name == "smart_cut" and o.smart_cut and not ai.available():
-            await call.answer("ИИ (Ollama) не запущен на компьютере. Без него возьму начало видео.", show_alert=True)
+            await call.answer("ИИ сейчас недоступен. Без него возьму начало видео.", show_alert=True)
     else:
-        values = CYCLES[name]
-        setattr(o, name, values[(values.index(getattr(o, name)) + 1) % len(values)])
+        values, now = CYCLES[name], getattr(o, name)  # после правки «сделай 45 сек» значения нет в списке
+        setattr(o, name, values[(values.index(now) + 1) % len(values)] if now in values else values[0])
     await show(call, s)
     await call.answer()
 
@@ -621,9 +684,12 @@ async def on_answer(call: CallbackQuery):
     if not s or not s.quiz:
         await call.answer()
         return
-    question = s.quiz.pop(0)
-    field_name, answers = question[0], question[2]
-    choice = call.data.split(":", 1)[1]
+    _, asked, choice = call.data.split(":") if call.data.count(":") == 2 else ("", "", "")
+    field_name, answers = s.quiz[0][0], s.quiz[0][2]
+    if asked != field_name or not (choice == "skip" or choice.isdigit() and int(choice) < len(answers)):
+        await call.answer("Это кнопка от старого вопроса, ответь на последний 🙂")
+        return
+    s.quiz.pop(0)
     if field_name == "sub_preset":
         key = answers[int(choice)][1] if choice != "skip" else "manual"
         if key != "manual":
@@ -637,6 +703,8 @@ async def on_answer(call: CallbackQuery):
         value = answers[int(choice)][1]
         if value == "custom" and field_name in ("hook_text", "cta_text"):
             s.awaiting_text = "hook" if field_name == "hook_text" else "cta"
+        elif value == "custom" and field_name in ("intro_ref", "cta_ref"):
+            s.awaiting_ref = field_name.removesuffix("_ref")
         else:
             setattr(s.options, field_name, value)
         if field_name == "music_track" and value == "custom":
@@ -675,7 +743,32 @@ async def on_color_back(call: CallbackQuery):
         await call.answer()
         return
     s.awaiting_color = False
-    s.quiz.insert(0, subtitle_details()[0])
+    s.quiz.insert(0, COLOR_Q)
+    await show(call, s)
+    await call.answer()
+
+
+@dp.callback_query(F.data == "ref_cancel")
+async def on_ref_cancel(call: CallbackQuery):
+    s = get_session(call)
+    if not s:
+        await call.answer()
+        return
+    if s.awaiting_ref:
+        setattr(s.options, f"{s.awaiting_ref}_ref", "")
+    s.awaiting_ref = ""
+    await show(call, s)
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("menu:"))
+async def on_menu(call: CallbackQuery):
+    s = get_session(call)
+    if not s:
+        await call.answer("Сначала отправь видео", show_alert=True)
+        return
+    key = call.data.split(":", 1)[1]
+    s.screen = key if key in GROUPS else ""
     await show(call, s)
     await call.answer()
 
@@ -799,13 +892,17 @@ async def on_music_back(call: CallbackQuery):
 
 @dp.callback_query(F.data == "cancel")
 async def on_cancel(call: CallbackQuery):
-    s = sessions.pop(call.from_user.id, None)
-    if s and not s.busy:
+    s = get_session(call)
+    if s and s.busy:
+        await call.answer("Уже монтирую, отменить не получится 🙂", show_alert=True)
+        return
+    sessions.pop(call.from_user.id, None)
+    if s:
         shutil.rmtree(s.workdir, ignore_errors=True)
     await call.message.edit_text("Отменено. Можешь отправить другое видео.")
 
 
-@dp.callback_query(F.data.in_({"go", "auto"}))
+@dp.callback_query(F.data.in_({"go", "auto", "again"}))
 async def on_go(call: CallbackQuery):
     s = get_session(call)
     if not s:
@@ -814,19 +911,45 @@ async def on_go(call: CallbackQuery):
     if s.busy:
         await call.answer("Уже монтирую, подожди 🙂", show_alert=True)
         return
+    if call.data == "again":
+        repeat_style(s)
+    s.stop_waiting()
     o = s.options
     if o.auto != "done":  # «Начать монтаж» после неудачного автомонтажа — уже ручной режим
         o.auto = "run" if call.data == "auto" else ""
-    if not (o.auto == "run" or o.ai_plan or (o.sfx and o.sfx_track == "ai") or o.cut_silence or o.subtitles or o.music or o.fades or o.color or o.aspect != "orig" or o.max_len
-            or o.photos or o.remove_fillers or o.autozoom or o.hook or o.audio_clean or o.cta or o.term_images):
+    if not (o.auto == "run" or o.ai_plan or o.facts or (o.sfx and o.sfx_track == "ai") or o.cut_silence
+            or o.subtitles or o.music or o.fades or o.color or o.aspect != "orig" or o.max_len or o.photos or o.remove_fillers or o.autozoom or o.hook or o.audio_clean or o.cta or o.term_images):
         await call.answer("Ничего не выбрано. Отметь хотя бы одну опцию.", show_alert=True)
         return
-    await call.message.edit_text("🤖 Принято! Всё выберу сам." if o.auto == "run" else "⏳ Принято!")
+    try:
+        await call.message.edit_text("🤖 Принято! Всё выберу сам." if o.auto == "run" else "⏳ Принято!")
+    except TelegramBadRequest:
+        pass  # старое сообщение или двойное нажатие: монтаж от этого зависеть не должен
     await start_job(s)
 
 
+# это относится к одному ролику, в следующий не переносим
+ONE_VIDEO = {"auto", "trim_start", "trim_end", "hook_text", "intro_ref", "cta_ref", "logo_file", "photo_files", "custom_music",
+             "replacements", "hotwords"}
+
+
+def repeat_style(s: Session):
+    """«Как в прошлом ролике»: те же настройки, кроме текстов и файлов прошлого видео."""
+    for k, v in db.last_options(s.user_id).items():
+        if k not in ONE_VIDEO and type(v) is type(getattr(s.options, k, None)):
+            setattr(s.options, k, v)
+    if s.options.photo_source != "auto" and not s.options.photo_files:
+        s.options.photos = False
+    if s.options.music_track == "custom":  # тот файл уже удалён
+        s.options.music_track = "ai"
+
+
 async def start_job(s: Session):
-    """Ставит видео в очередь. Первый монтаж списывает попытку, правки бесплатные."""
+    """Ставит видео в очередь. Первый монтаж списывает попытку, правки бесплатные.
+    От проверки busy до busy = True нет await: двойное нажатие не спишет две попытки."""
+    if s.busy:
+        await bot.send_message(s.chat_id, "Подожди, я ещё монтирую 🙂 Правку можно прислать после.")
+        return
     if not s.has_result:
         ok, reason, charge = db.check_quota(s.user_id, s.duration)
         if not ok:
@@ -860,7 +983,7 @@ async def on_settings(call: CallbackQuery):
     if not s:
         await call.answer("Видео уже удалено, отправь его заново", show_alert=True)
         return
-    s.quiz, s.awaiting_music, s.awaiting_photos = [], False, ""
+    s.stop_waiting()
     await send_screen(s)
     await call.answer()
 
@@ -938,6 +1061,9 @@ async def on_audio(message: Message):
     if not s:
         await message.answer("Сначала отправь видео, потом звук для него.")
         return
+    if s.busy:
+        await message.answer("Подожди, я ещё монтирую 🙂 Звук можно прислать после.")
+        return
     media = message.audio or message.voice or message.document
     if (media.file_size or 0) / 1024 / 1024 > MAX_DOWNLOAD_MB:
         await message.answer(f"Аудиофайл больше {MAX_DOWNLOAD_MB} МБ, Telegram не даст его скачать. Пришли ссылку.")
@@ -955,6 +1081,10 @@ async def on_text(message: Message):
     s = sessions.get(message.from_user.id)
     if not s:
         await message.answer("Отправь мне видео, и я его смонтирую 🎬\nПодробнее: /start", reply_markup=MENU)
+        return
+
+    if s.awaiting_ref:
+        await message.answer("Жду картинку-пример. Если передумал, нажми «Без примера».")
         return
 
     if s.awaiting_text:
@@ -979,8 +1109,12 @@ async def on_text(message: Message):
         if not url:
             await message.answer("Это не похоже на ссылку. Пришли ссылку на звук или аудиофайл.")
             return
+        if s.busy:
+            await message.answer("Подожди, я ещё монтирую 🙂 Звук можно прислать после.")
+            return
         status = await message.answer("⬇️ Скачиваю звук...")
         try:
+            await asyncio.to_thread(website.check_public, url.group(0))
             path = await asyncio.to_thread(editor.download_audio_link, url.group(0), s.workdir)
         except Exception as e:
             log.exception("Не удалось скачать звук")
@@ -1085,7 +1219,7 @@ async def study_site(message: Message, s: Session, url: str):
     if used:
         lines += ["", "Добавил в ролик: " + ", ".join(used) + ".", "Поменять можно правкой, например: «слайд: Звони сейчас»."]
     elif not ai.available():
-        lines += ["", "Чтобы я сам сделал из этого заголовок и финальный слайд, запусти ИИ (Ollama)."]
+        lines += ["", "ИИ сейчас недоступен, поэтому заголовок и финальный слайд из этого не собрал."]
     await status.edit_text("\n".join(lines)[:4000])
     if s.has_result and used:
         await message.answer("Перемонтирую с информацией с сайта...")
@@ -1125,15 +1259,37 @@ async def on_photo(message: Message):
     if not s:
         await message.answer("Сначала отправь видео, потом фото для него.")
         return
+    if s.busy:
+        await message.answer("Подожди, я ещё монтирую 🙂 Фото можно прислать после.")
+        return
     folder = s.workdir / "photos"
     folder.mkdir(exist_ok=True)
     name = uuid.uuid4().hex[:8]  # несколько фото альбомом приходят одновременно, имена не должны совпасть
     raw, path = folder / f"upload_{name}", folder / f"{name}.jpg"
     file_id = message.photo[-1].file_id if message.photo else message.document.file_id
-    await bot.download(file_id, destination=raw)
-    await asyncio.to_thread(photos.to_jpg, raw, path)
-    raw.unlink(missing_ok=True)
+    try:
+        await bot.download(file_id, destination=raw)
+        await asyncio.to_thread(photos.to_jpg, raw, path)
+    except Exception as e:
+        log.warning("Фото не открылось: %s", e)
+        await message.answer("😔 Не смог открыть эту картинку. Пришли её как фото, а не файлом.")
+        return
+    finally:
+        raw.unlink(missing_ok=True)
     caption = (message.caption or "").strip()
+    ref = s.awaiting_ref or {"начало": "intro", "начальный слайд": "intro", "финал": "cta", "финальный слайд": "cta",
+                             "конец": "cta"}.get(caption.lower())
+    if ref:
+        setattr(s.options, f"{ref}_ref", str(path))
+        setattr(s.options, "hook" if ref == "intro" else "cta", True)
+        s.awaiting_ref = ""
+        s.quiz = [q for q in s.quiz if not (ref == "cta" and q[0] == "cta_bg")]  # фон возьмём с примера
+        if s.has_result and not s.quiz:
+            await message.answer("✅ Сделаю слайд по этому примеру, перемонтирую...")
+            await start_job(s)
+            return
+        await send_screen(s, prefix=f"✅ Сделаю в стиле этой картинки оформление {REF_NAMES[ref]} слайда.\n\n")
+        return
     if caption.lower() in ("лого", "логотип", "logo"):
         s.options.logo_file = str(path)
         await message.answer("✅ Логотип сохранил, он будет на финальном слайде. Включи «Финальный слайд», если он выключен.")
@@ -1201,9 +1357,9 @@ async def thank_referrer(user_id: int):
 
 
 async def handle_job(s: Session):
-    status = await bot.send_message(s.chat_id, "⬇️ Скачиваю видео...")
     log.info("Задача: user=%s, опции=%s", s.user_id, s.options)
     loop = asyncio.get_running_loop()
+    status = None
 
     async def set_status(text: str):
         try:
@@ -1216,37 +1372,50 @@ async def handle_job(s: Session):
         asyncio.run_coroutine_threadsafe(set_status(text), loop)
 
     try:
+        status = await bot.send_message(s.chat_id, "⬇️ Скачиваю видео...")
         src = s.workdir / "input.mp4"
         if not src.exists():
-            await bot.download(s.file_id, destination=src)
+            await download_video(s.file_id, src)
         t0 = time.monotonic()
         result, notes = await asyncio.to_thread(editor.process, src, s.workdir, s.options, on_step)
         mb = lambda who: resource.getrusage(who).ru_maxrss // 1024  # на Linux в КБ
         log.info("Монтаж за %.0f сек; пик памяти с запуска: бот %d МБ, ffmpeg %d МБ; ядер видно: %s",
                  time.monotonic() - t0, mb(resource.RUSAGE_SELF), mb(resource.RUSAGE_CHILDREN), os.cpu_count())
 
-        size_mb = result.stat().st_size / 1024 / 1024
-        if size_mb > MAX_UPLOAD_MB:
-            raise RuntimeError(f"Готовое видео {size_mb:.0f} МБ, это больше лимита Telegram ({MAX_UPLOAD_MB} МБ)")
+        if result.stat().st_size > MAX_UPLOAD_MB * 1024 * 1024:
+            await set_status("🗜 Сжимаю под лимит Telegram...")
+            result = await asyncio.to_thread(editor.shrink, result, MAX_UPLOAD_MB)
 
         await set_status("📤 Отправляю...")
         caption = "\n".join(["Готово ✅", *notes, "", "Хочешь что-то поменять? Просто напиши, например: «субтитры больше»"])
         msg = await bot.send_video(s.chat_id, FSInputFile(result), caption=caption[:1000],
                                    supports_streaming=True, reply_markup=result_keyboard())
-        s.has_result = True
-        media = msg.video or msg.animation or msg.document  # ролик без звука Telegram возвращает как анимацию
-        db.finish_video(s.video_id, file_id=media.file_id if media else None)
-        await status.delete()
-        await thank_referrer(s.user_id)
     except Exception as e:
         log.exception("Ошибка обработки видео")
         db.finish_video(s.video_id, str(e)[:2000])
         if not s.has_result:
             db.refund(s.user_id, s.charge)
-        await bot.send_message(s.chat_id, "😔 Не получилось обработать видео. Попытка не списана, "
-                                          f"попробуй ещё раз.\n\nПричина: {str(e)[:300]}")
+        for f in [*s.workdir.glob("*.mp4"), s.workdir / "cut.json"]:  # недописанные файлы при повторе не берём
+            if f.name != "input.mp4":
+                f.unlink(missing_ok=True)
+        try:
+            await bot.send_message(s.chat_id, "😔 Не получилось обработать видео. Попытка не списана, "
+                                              f"попробуй ещё раз.\n\nПричина: {str(e)[:300]}")
+        except Exception as e2:  # человек заблокировал бота
+            log.warning("Не сообщил user=%s об ошибке: %s", s.user_id, e2)
+        return
     finally:
         s.busy = False
+    # ролик уже у человека: сбой ниже не должен превращать его в «ошибку» и возвращать попытку
+    s.has_result = True
+    media = msg.video or msg.animation or msg.document  # ролик без звука Telegram возвращает как анимацию
+    db.finish_video(s.video_id, file_id=media.file_id if media else None,
+                    options=json.dumps(asdict(s.options), ensure_ascii=False))
+    try:
+        await status.delete()
+    except Exception:
+        pass
+    await thank_referrer(s.user_id)
 
 
 async def notify_interrupted():
@@ -1266,6 +1435,8 @@ async def worker():
         s = await queue.get()
         try:
             await handle_job(s)
+        except Exception:  # одна упавшая задача не должна остановить очередь для всех
+            log.exception("Сбой в очереди")
         finally:
             queue.task_done()
 
@@ -1291,6 +1462,15 @@ async def main():
         log.info("Админ-панель: http://%s:%s", "localhost" if ADMIN_HOST == "127.0.0.1" else ADMIN_HOST, ADMIN_PORT)
     else:
         log.info("Админ-панель выключена: задай ADMIN_PASSWORD в .env")
+    bad_key = await asyncio.to_thread(ai.key_error)
+    if bad_key:
+        log.error("Claude не принял ключ: %s", bad_key)
+        for admin_id in ADMIN_IDS:
+            try:
+                await bot.send_message(admin_id, "⚠️ Claude не принял ANTHROPIC_API_KEY, поэтому все функции ИИ выключены. "
+                                                 "Поставь рабочий ключ в переменных сервера.")
+            except Exception as e:
+                log.warning("Не предупредил админа %s о ключе: %s", admin_id, e)
     log.info("Бот запущен")
     await dp.start_polling(bot)
 
