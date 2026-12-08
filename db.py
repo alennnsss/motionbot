@@ -49,15 +49,22 @@ conn.executescript(
 
 # новые колонки в users (для старых баз добавляем, если их нет)
 _cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}
+_new_free_at = "free_at" not in _cols
 for _name, _type in [("username", "TEXT"), ("first_name", "TEXT"), ("created", "TEXT"), ("last_seen", "TEXT"),
                      ("blocked", "INTEGER DEFAULT 0"), ("note", "TEXT"),
-                     ("free_used", "INTEGER NOT NULL DEFAULT 0")]:
+                     ("free_used", "INTEGER NOT NULL DEFAULT 0"),
+                     ("ref_by", "INTEGER"), ("ref_paid", "INTEGER NOT NULL DEFAULT 0"),
+                     ("free_at", "TEXT")]:  # когда потрачено бесплатное видео: от этой даты считаем FREE_DAYS
     if _name not in _cols:
         conn.execute(f"ALTER TABLE users ADD COLUMN {_name} {_type}")
 _cols = {r["name"] for r in conn.execute("PRAGMA table_info(videos)")}
-for _name, _type in [("chat_id", "INTEGER"), ("charge", "TEXT DEFAULT ''")]:  # чтобы после перезапуска вернуть попытку
+for _name, _type in [("chat_id", "INTEGER"), ("charge", "TEXT DEFAULT ''"),  # чтобы после перезапуска вернуть попытку
+                     ("file_id", "TEXT")]:  # готовый ролик в Telegram, для «Мои ролики»
     if _name not in _cols:
         conn.execute(f"ALTER TABLE videos ADD COLUMN {_name} {_type}")
+if _new_free_at:  # у старых пользователей берём дату их бесплатного видео; если её нет, лимит обновится сразу
+    conn.execute("UPDATE users SET free_at = (SELECT MAX(created) FROM videos v "
+                 "WHERE v.user_id = users.user_id AND v.charge = 'free' AND v.status = 'done')")
 conn.commit()
 
 
@@ -69,8 +76,17 @@ def get_user(user_id: int) -> sqlite3.Row:
         "UPDATE users SET used_today = 0, day = ? WHERE user_id = ? AND (day IS NULL OR day != ?)",
         (today, user_id, today),
     )
+    # прошло FREE_DAYS дней — бесплатное видео снова доступно
+    renewed = (datetime.now() - timedelta(days=plans.FREE_DAYS)).isoformat(timespec="seconds")
+    conn.execute("UPDATE users SET free_used = 0 WHERE user_id = ? AND free_used > 0 AND (free_at IS NULL OR free_at <= ?)",
+                 (user_id, renewed))
     conn.commit()
     return conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+
+
+def next_free(user: sqlite3.Row) -> str:
+    """Когда обновится бесплатный лимит, например «18.12»."""
+    return (datetime.fromisoformat(user["free_at"]) + timedelta(days=plans.FREE_DAYS)).strftime("%d.%m")
 
 
 def is_pro(user: sqlite3.Row) -> bool:
@@ -96,7 +112,7 @@ def check_quota(user_id: int, duration: float) -> tuple[bool, str, str]:
     elif user["free_used"] < plans.FREE_VIDEOS:
         reason = f"Бесплатное видео — до {plans.FREE_MAX_SEC} секунд."
     else:
-        reason = "Бесплатное видео уже использовано."
+        reason = f"Бесплатное видео уже использовано. Следующее будет доступно {next_free(user)}."
     return False, reason + " Купить Pro или разовое видео: /plans", ""
 
 
@@ -109,6 +125,8 @@ _CHARGE_SQL = {  # что списать / вернуть за видео
 
 def consume(user_id: int, charge: str):
     if charge:
+        if charge == "free":  # срок идёт от первого бесплатного видео в периоде
+            conn.execute("UPDATE users SET free_at = ? WHERE user_id = ? AND free_used = 0", (now(), user_id))
         conn.execute(f"UPDATE users SET {_CHARGE_SQL[charge][0]} WHERE user_id = ?", (user_id,))
         conn.commit()
 
@@ -205,9 +223,34 @@ def take_interrupted() -> list[sqlite3.Row]:
     return rows
 
 
-def finish_video(video_id: int, error: str | None = None):
-    conn.execute("UPDATE videos SET status = ?, error = ? WHERE id = ?", ("error" if error else "done", error, video_id))
+def finish_video(video_id: int, error: str | None = None, file_id: str | None = None):
+    conn.execute("UPDATE videos SET status = ?, error = ?, file_id = ? WHERE id = ?",
+                 ("error" if error else "done", error, file_id, video_id))
     conn.commit()
+
+
+def my_videos(user_id: int) -> list[sqlite3.Row]:
+    return query("SELECT * FROM videos WHERE user_id = ? AND file_id IS NOT NULL ORDER BY id DESC LIMIT 10", (user_id,))
+
+
+# ---------- реферальная программа ----------
+
+def set_referrer(user_id: int, ref_by: int):
+    """Запоминаем, кто пригласил. Только один раз и только тех, кто ещё не делал видео."""
+    conn.execute("UPDATE users SET ref_by = ? WHERE user_id = ? AND user_id != ? AND ref_by IS NULL "
+                 "AND EXISTS (SELECT 1 FROM users WHERE user_id = ?) "
+                 "AND NOT EXISTS (SELECT 1 FROM videos WHERE user_id = ?)", (ref_by, user_id, ref_by, ref_by, user_id))
+    conn.commit()
+
+
+def reward_referrer(user_id: int) -> int | None:
+    """Друг сделал ролик: один раз начисляет награду пригласившему и возвращает его id."""
+    cur = conn.execute("UPDATE users SET ref_paid = 1 WHERE user_id = ? AND ref_by IS NOT NULL AND ref_paid = 0", (user_id,))
+    if not cur.rowcount:
+        return None
+    ref_by = get_user(user_id)["ref_by"]
+    add_credits(ref_by, plans.REF_CREDITS)
+    return ref_by
 
 
 def get_fixes(user_id: int) -> list[tuple[str, str]]:

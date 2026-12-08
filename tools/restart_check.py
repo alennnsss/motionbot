@@ -28,4 +28,27 @@ assert statuses == {fresh: "error", old: "error", done: "done"}, statuses
 db.refund(1, rows[0]["charge"])
 assert db.get_user(1)["free_used"] == 0
 assert db.take_interrupted() == []  # второй перезапуск никого не предупреждает повторно
-print("ok: прерванный монтаж возвращает попытку, старые записи закрыты, повтора нет")
+
+# бесплатное видео: раз в FREE_DAYS дней
+from datetime import datetime, timedelta  # noqa: E402
+
+import plans  # noqa: E402
+
+
+def used_days_ago(days):
+    at = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
+    db.conn.execute("UPDATE users SET free_at = ? WHERE user_id = 5", (at,))
+
+
+db.get_user(5)
+assert db.check_quota(5, 30)[2] == "free"
+db.consume(5, "free")
+ok, reason, _ = db.check_quota(5, 30)
+assert not ok and (datetime.now() + timedelta(days=plans.FREE_DAYS)).strftime("%d.%m") in reason, reason
+used_days_ago(plans.FREE_DAYS - 0.01)
+assert not db.check_quota(5, 30)[0]
+used_days_ago(plans.FREE_DAYS + 0.01)
+assert db.check_quota(5, 30)[2] == "free"
+db.consume(5, "free")  # новый срок пошёл от сегодняшнего видео, лимит не копится
+assert not db.check_quota(5, 30)[0]
+print("ok: прерванный монтаж возвращает попытку, старые записи закрыты, повтора нет; бесплатный лимит обновляется")

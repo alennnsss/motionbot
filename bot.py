@@ -8,15 +8,18 @@ import resource
 import shutil
 import time
 import uuid
+from urllib.parse import quote
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
-from aiogram.filters import Command, CommandStart
-from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup,
-                           LabeledPrice, Message, PreCheckoutQuery, ReactionTypeEmoji)
+from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import (BotCommand, CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup,
+                           KeyboardButton, LabeledPrice, Message, PreCheckoutQuery, ReactionTypeEmoji,
+                           ReplyKeyboardMarkup)
 
 import ai
 import db
@@ -171,6 +174,21 @@ def questions_for(option: str) -> list:
 
 # ---------- Клавиатуры ----------
 
+BTN_GO, BTN_BALANCE, BTN_VIDEOS = "▶️ Начать монтаж", "👛 Баланс", "🎞 Мои ролики"
+BTN_REF, BTN_SUPPORT = "🎁 Реф. программа", "🎧 Поддержка"
+MENU_BUTTONS = {BTN_GO, BTN_BALANCE, BTN_VIDEOS, BTN_REF, BTN_SUPPORT}
+MENU = ReplyKeyboardMarkup(  # постоянное меню под полем ввода
+    keyboard=[[KeyboardButton(text=BTN_GO, style="primary")],
+              [KeyboardButton(text=BTN_BALANCE, style="success"), KeyboardButton(text=BTN_VIDEOS, style="primary")],
+              [KeyboardButton(text=BTN_REF), KeyboardButton(text=BTN_SUPPORT)]],
+    resize_keyboard=True, is_persistent=True, input_field_placeholder="Пришли видео или напиши правку")
+
+
+def plans_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[b(text=f"{p['title']} — {p['stars']} ⭐", callback_data=f"buy:{key}")]
+                                                 for key, p in plans.PRODUCTS.items()])
+
+
 def onoff(flag: bool) -> str:
     return "✅" if flag else "▫️"
 
@@ -287,10 +305,77 @@ async def show(call: CallbackQuery, s: Session):
             await bot.send_message(s.chat_id, text, reply_markup=kb)
 
 
-# ---------- Команды ----------
+# ---------- Поддержка: вопрос уходит админам, ответ админа (реплаем) — обратно человеку ----------
+
+support_waiting: set[int] = set()  # нажали «Поддержка», ждём вопрос
+SUPPORT_RE = re.compile(r"🆘 ID (\d+)")
+
+
+def is_support_question(message: Message) -> bool:
+    """Первое сообщение после «Поддержка». Команда, кнопка меню или видео вместо вопроса отменяют ожидание."""
+    user_id = message.from_user.id
+    if user_id not in support_waiting:
+        return False
+    support_waiting.discard(user_id)
+    text = message.text or ""
+    return bool(message.photo or (text and not text.startswith("/") and text not in MENU_BUTTONS))
+
+
+@dp.message(is_support_question)
+async def on_support_question(message: Message):
+    user = message.from_user
+    head = f"🆘 ID {user.id} · {user.full_name}" + (f" · @{user.username}" if user.username else "")
+    text = f"{head}\n\n{message.text or message.caption or ''}\n\n"
+    hint = "Ответь на это сообщение реплаем — бот передаст."
+    sent = 0
+    for admin_id in ADMIN_IDS:
+        try:
+            if message.photo:
+                await bot.send_photo(admin_id, message.photo[-1].file_id, caption=text[:950] + hint)
+            else:
+                await bot.send_message(admin_id, text[:4000] + hint)
+            sent += 1
+        except Exception as e:
+            log.warning("Вопрос в поддержку не дошёл до админа %s: %s", admin_id, e)
+    await message.answer("✅ Передал. Ответ придёт сюда." if sent else
+                         "😔 Не получилось передать сообщение. Попробуй чуть позже.", reply_markup=MENU)
+
+
+def support_reply_to(message: Message) -> dict | bool:
+    """Админ ответил реплаем на вопрос из поддержки: достаём id человека."""
+    q = message.reply_to_message
+    if message.from_user.id not in ADMIN_IDS or not q or not q.from_user or q.from_user.id != bot.id:
+        return False
+    m = SUPPORT_RE.match(q.text or q.caption or "")
+    return {"client_id": int(m.group(1))} if m else False
+
+
+@dp.message(support_reply_to)
+async def on_support_reply(message: Message, client_id: int):
+    try:
+        await bot.send_message(client_id, "💬 Ответ поддержки:")
+        await message.copy_to(client_id)
+    except Exception as e:
+        await message.answer(f"😔 Не доставлено: {str(e)[:200]}")
+        return
+    await message.answer("✅ Ответ отправлен")
+
+
+@dp.message(Command("support", "paysupport"))
+@dp.message(F.text == BTN_SUPPORT)
+async def cmd_support(message: Message):
+    support_waiting.add(message.from_user.id)
+    await message.answer("🎧 Опиши вопрос одним сообщением, можно приложить скриншот. Мы ответим прямо здесь.\n\n"
+                         "Если видео не обработалось, попытка возвращается автоматически.", reply_markup=MENU)
+
+
+# ---------- Команды и главное меню ----------
 
 @dp.message(CommandStart())
-async def cmd_start(message: Message):
+async def cmd_start(message: Message, command: CommandObject):
+    ref = re.fullmatch(r"ref_(\d{1,15})", command.args or "")
+    if ref:
+        db.set_referrer(message.from_user.id, int(ref.group(1)))
     await message.answer(
         "Привет! Я монтирую короткие видео для Reels, TikTok и Shorts.\n\n"
         "Просто отправь мне видео (до 5 минут), выбери, что сделать, и я пришлю готовый ролик:\n"
@@ -305,11 +390,69 @@ async def cmd_start(message: Message):
         "🔗 пришли ссылку на сайт — возьму с него информацию для ролика\n"
         "📝 напишу описание и хэштеги\n\n"
         "А потом можно просто написать правки: «субтитры больше», «убери музыку», «обрежь первые 3 сек».\n\n"
-        "Словарь имён для субтитров: /words\nТарифы: /plans  ·  Мой тариф: /me"
+        "Словарь имён для субтитров: /words\nВсё остальное — в меню внизу 👇",
+        reply_markup=MENU,
     )
 
 
+@dp.message(F.text == BTN_GO)
+async def on_menu_go(message: Message):
+    s = sessions.get(message.from_user.id)
+    if s and s.busy:
+        await message.answer("Я ещё монтирую прошлое видео, пришлю, когда будет готово 🙂")
+        return
+    if s and not s.has_result:  # видео уже прислано — возвращаем к настройкам
+        await send_screen(s)
+        return
+    ok, reason, _ = db.check_quota(message.from_user.id, 0)
+    if not ok:
+        await message.answer(reason, reply_markup=plans_keyboard())
+        return
+    await message.answer(f"🎬 Пришли видео: до {plans.PRO_MAX_SEC // 60} минут и до {MAX_DOWNLOAD_MB} МБ.", reply_markup=MENU)
+
+
+@dp.message(Command("videos"))
+@dp.message(F.text == BTN_VIDEOS)
+async def cmd_videos(message: Message):
+    rows = db.my_videos(message.from_user.id)
+    if not rows:
+        await message.answer("🎞 Здесь появятся готовые ролики. Пришли видео, и я смонтирую первый.", reply_markup=MENU)
+        return
+    kb = [[b(text=f"{i}. {r['created'][8:10]}.{r['created'][5:7]}" + (" · правка" if r["is_edit"] else ""),
+             callback_data=f"video:{r['id']}")] for i, r in enumerate(rows, 1)]
+    await message.answer("🎞 Последние ролики, новые сверху. Нажми, чтобы получить:",
+                         reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
+
+
+@dp.callback_query(F.data.startswith("video:"))
+async def on_my_video(call: CallbackQuery):
+    video_id = int(call.data.split(":", 1)[1])
+    row = next((r for r in db.my_videos(call.from_user.id) if r["id"] == video_id), None)
+    if not row:
+        await call.answer("Этого ролика уже нет в списке", show_alert=True)
+        return
+    await call.answer()
+    try:
+        await bot.send_video(call.from_user.id, row["file_id"], supports_streaming=True)
+    except TelegramBadRequest:  # ролик без звука Telegram хранит как анимацию
+        await bot.send_animation(call.from_user.id, row["file_id"])
+
+
+@dp.message(Command("ref"))
+@dp.message(F.text == BTN_REF)
+async def cmd_ref(message: Message):
+    user_id = message.from_user.id
+    link = f"https://t.me/{(await bot.me()).username}?start=ref_{user_id}"
+    invited, paid = db.query("SELECT COUNT(*), COALESCE(SUM(ref_paid), 0) FROM users WHERE ref_by = ?", (user_id,))[0]
+    share = f"https://t.me/share/url?url={quote(link, safe='')}&text={quote('Бот сам монтирует видео для Reels и TikTok')}"
+    await message.answer(
+        f"🎁 Пригласи друга. Когда он сделает первый ролик, ты получишь видео в подарок: +{plans.REF_CREDITS}.\n\n"
+        f"Твоя ссылка:\n{link}\n\nПришли по ссылке: {invited}\nПолучено видео: {paid * plans.REF_CREDITS}",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[b(text="📤 Отправить другу", url=share)]]))
+
+
 @dp.message(Command("me"))
+@dp.message(F.text == BTN_BALANCE)
 async def cmd_me(message: Message):
     user = db.get_user(message.from_user.id)
     if message.from_user.id in ADMIN_IDS:
@@ -320,25 +463,20 @@ async def cmd_me(message: Message):
     else:
         left = max(plans.FREE_VIDEOS - user["free_used"], 0)
         text = f"Тариф: Бесплатный\nБесплатных видео осталось: {left}"
-    await message.answer(f"{text}\nРазовых видео: {user['credits']}")
+        if not left:
+            text += f"\nСледующее бесплатное: {db.next_free(user)}"
+    await message.answer(f"👛 {text}\nРазовых видео: {user['credits']}\n\nПополнить через Telegram Stars:",
+                         reply_markup=plans_keyboard())
 
 
 @dp.message(Command("plans"))
 async def cmd_plans(message: Message):
-    rows = [[InlineKeyboardButton(text=f"{p['title']} — {p['stars']} ⭐", callback_data=f"buy:{key}")]
-            for key, p in plans.PRODUCTS.items()]
     await message.answer(
-        f"Бесплатно: {plans.FREE_VIDEOS} видео до {plans.FREE_MAX_SEC} сек., дальше платно.\n"
+        f"Бесплатно: {plans.FREE_VIDEOS} видео до {plans.FREE_MAX_SEC} сек. раз в {plans.FREE_DAYS} дней.\n"
         f"Pro: до {plans.PRO_DAILY} видео в день, до {plans.PRO_MAX_SEC // 60} минут.\n\n"
         "Оплата через Telegram Stars:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        reply_markup=plans_keyboard(),
     )
-
-
-@dp.message(Command("paysupport"))
-async def cmd_paysupport(message: Message):
-    await message.answer("Проблема с оплатой? Напиши, что случилось, и мы ответим. Если видео не обработалось, "
-                         "попытка возвращается автоматически.")
 
 
 @dp.message(Command("givepro"))
@@ -697,7 +835,8 @@ async def start_job(s: Session):
                               s.chat_id, s.charge if not s.has_result else "")
     s.busy = True
     await queue.put(s)
-    await bot.send_message(s.chat_id, f"⏳ Видео в очереди (место: {queue.qsize()}). Пришлю, когда будет готово.")
+    await bot.send_message(s.chat_id, f"⏳ Видео в очереди (место: {queue.qsize()}). Пришлю, когда будет готово.",
+                           reply_markup=MENU)
 
 
 # ---------- После готового ролика: правки ----------
@@ -808,7 +947,7 @@ async def on_audio(message: Message):
 async def on_text(message: Message):
     s = sessions.get(message.from_user.id)
     if not s:
-        await message.answer("Отправь мне видео, и я его смонтирую 🎬\nПодробнее: /start")
+        await message.answer("Отправь мне видео, и я его смонтирую 🎬\nПодробнее: /start", reply_markup=MENU)
         return
 
     if s.awaiting_text:
@@ -1044,6 +1183,16 @@ async def cmd_delword(message: Message):
 
 # ---------- Обработка очереди ----------
 
+async def thank_referrer(user_id: int):
+    ref_by = db.reward_referrer(user_id)
+    if not ref_by:
+        return
+    try:
+        await bot.send_message(ref_by, f"🎁 Твой друг сделал первый ролик. Тебе начислено видео: +{plans.REF_CREDITS}.")
+    except Exception as e:
+        log.warning("Не сообщил user=%s о награде: %s", ref_by, e)
+
+
 async def handle_job(s: Session):
     status = await bot.send_message(s.chat_id, "⬇️ Скачиваю видео...")
     log.info("Задача: user=%s, опции=%s", s.user_id, s.options)
@@ -1075,11 +1224,13 @@ async def handle_job(s: Session):
 
         await set_status("📤 Отправляю...")
         caption = "\n".join(["Готово ✅", *notes, "", "Хочешь что-то поменять? Просто напиши, например: «субтитры больше»"])
-        await bot.send_video(s.chat_id, FSInputFile(result), caption=caption[:1000],
-                             supports_streaming=True, reply_markup=result_keyboard())
+        msg = await bot.send_video(s.chat_id, FSInputFile(result), caption=caption[:1000],
+                                   supports_streaming=True, reply_markup=result_keyboard())
         s.has_result = True
-        db.finish_video(s.video_id)
+        media = msg.video or msg.animation or msg.document  # ролик без звука Telegram возвращает как анимацию
+        db.finish_video(s.video_id, file_id=media.file_id if media else None)
         await status.delete()
+        await thank_referrer(s.user_id)
     except Exception as e:
         log.exception("Ошибка обработки видео")
         db.finish_video(s.video_id, str(e)[:2000])
@@ -1122,6 +1273,9 @@ async def main():
     shutil.rmtree(WORK_DIR, ignore_errors=True)  # старые временные файлы после прошлого запуска
     WORK_DIR.mkdir(exist_ok=True)
     await notify_interrupted()
+    await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in (
+        ("start", "Что умеет бот"), ("me", "Баланс"), ("plans", "Тарифы"), ("videos", "Мои ролики"),
+        ("ref", "Реферальная программа"), ("words", "Словарь имён для субтитров"), ("support", "Поддержка"))])
     for _ in range(WORKERS):
         asyncio.create_task(worker())
     if ADMIN_PASSWORD:
