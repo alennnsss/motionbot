@@ -1,0 +1,10 @@
+.env
+venv/
+.venv/
+__pycache__/
+work/
+cache/
+*.db
+.git/
+previews/music/
+voices/

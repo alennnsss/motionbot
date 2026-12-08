@@ -1,0 +1,9 @@
+aiogram>=3.34,<4
+faster-whisper>=1.1
+python-dotenv>=1.0
+numpy
+yt-dlp
+mediapipe
+pillow
+anthropic>=2.16,<3
+piper-tts>=1.9,<2
