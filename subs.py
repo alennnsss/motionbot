@@ -169,12 +169,33 @@ def plate(t0: float, t1: float, text: str, font_name: str, size: float, box_col:
 
 
 def apply_word_fixes(lines: list[list], replacements: list):
-    """«замени Маша на Магжан»: исправляем слова (без учёта регистра, знаки препинания сохраняем)."""
+    """«замени Маша на Магжан»: исправляем слова (без учёта регистра, знаки препинания сохраняем).
+    Исправление из нескольких слов («Си плюс плюс» → «C++») заменяет их подряд: первое слово получает новый текст
+    и время до конца последнего, остальные убираются."""
+    norm = lambda s: s.strip(" .,!?:;…«»\"()").lower()
     for old, new in replacements:
-        pattern = re.compile(re.escape(old), re.IGNORECASE)
+        want = [norm(t) for t in old.split()]
+        if len(want) < 2:
+            pattern = re.compile(re.escape(old), re.IGNORECASE)
+            for line in lines:
+                for w in line:
+                    w[2] = pattern.sub(new, w[2])
+            continue
+        flat, i, n = [w for line in lines for w in line], 0, len(want)
+        while i + n <= len(flat):
+            if [norm(w[2]) for w in flat[i:i + n]] != want:
+                i += 1
+                continue
+            first, last = flat[i], flat[i + n - 1]
+            tail = re.search(r"[.,!?:;…»\"]*$", last[2].strip()).group()
+            first[2] = first[2][:len(first[2]) - len(first[2].lstrip())] + new + tail
+            first[1] = last[1]
+            for w in flat[i + 1:i + n]:
+                w[2] = None
+            i += n
         for line in lines:
-            for w in line:
-                w[2] = pattern.sub(new, w[2])
+            line[:] = [w for w in line if w[2] is not None]
+    lines[:] = [line for line in lines if line]
 
 
 def write_ass(path, lines: list[list], opt, W: int, H: int, keywords: dict | None = None,

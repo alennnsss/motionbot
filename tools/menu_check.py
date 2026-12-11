@@ -206,7 +206,25 @@ async def main():
         except ValueError:
             pass
     bot.shutil.rmtree(s.workdir)
-    print("ok: меню, баланс, мои ролики, рефералы, поддержка")
+
+    # склейка: второе видео до монтажа доклеивается к первому, монтаж получает одно видео
+    await say(7, video=Video(file_id="A", file_unique_id="a", width=1, height=1, duration=2))
+    out = await say(7, video=Video(file_id="B", file_unique_id="b", width=1, height=1, duration=3))
+    s7 = bot.sessions[7]
+    assert s7.extra == ["B"] and s7.duration == 5 and "склею все 2" in out[0][1].text, (s7, out)
+    out = await say(7, video=Video(file_id="C", file_unique_id="c", width=1, height=1, duration=60))
+    assert s7.extra == ["B"] and "Склеенный ролик выйдет 65 сек" in out[0][1].text, out  # бесплатно — до 60 сек
+
+    async def real_download(file_id, destination):
+        bot.editor.run([bot.editor.FFMPEG, "-y", "-f", "lavfi", "-i", "testsrc=size=320x240:duration=1", "-f", "mp4", str(destination)])
+    object.__setattr__(bot.bot, "download", real_download)
+    seen = []
+    bot.editor.process = lambda src, workdir, options, on_step: (seen.append(bot.editor.get_duration(src)) or src, [])
+    s7.video_id = db.add_video(7, 5, "{}", False)
+    await bot.handle_job(s7)
+    assert seen and abs(seen[0] - 2) < 0.2 and not s7.extra and not list(s7.workdir.glob("clip*")), (seen, s7)
+    bot.shutil.rmtree(s7.workdir)
+    print("ok: меню, баланс, мои ролики, рефералы, поддержка, склейка")
 
 
 asyncio.run(main())

@@ -20,7 +20,8 @@ import slides
 import styles
 import subs
 import terms
-from config import BASE_DIR, FFMPEG, CPU_THREADS, FFPROBE, FONTS_DIR, MUSIC_DIR, SFX_DIR, WHISPER_MODEL
+from config import (ASR_ENGINE, BASE_DIR, FFMPEG, CPU_THREADS, FFPROBE, FONTS_DIR, GIGAAM_MODEL, GIGAAM_REVISION, MUSIC_DIR,
+                    SFX_DIR, WHISPER_MODEL)
 
 log = logging.getLogger("motionbot.editor")
 
@@ -143,6 +144,23 @@ def has_audio(path: Path) -> bool:
     return bool(out.stdout.strip())
 
 
+def concat(parts: list[Path], dst: Path):
+    """Склейка нескольких видео в одно: все в кадр первого (с полями), 30 fps, один формат звука."""
+    W, H, _ = frame_sizes(parts[0], "orig")
+    graph, labels = [], ""
+    for i, p in enumerate(parts):
+        graph.append(f"[{i}:v]scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,"
+                     f"setsar=1,fps=30,format=yuv420p[v{i}]")
+        # видео без звука получает тишину своей длины, иначе concat не соберёт дорожку
+        graph.append(f"[{i}:a]aformat=sample_rates=48000:channel_layouts=stereo[a{i}]" if has_audio(p) else
+                     f"anullsrc=r=48000:cl=stereo,atrim=duration={get_duration(p):.3f}[a{i}]")
+        labels += f"[v{i}][a{i}]"
+    graph.append(f"{labels}concat=n={len(parts)}:v=1:a=1[v][a]")
+    run([FFMPEG, "-y", *[y for p in parts for y in ("-i", str(p))], "-filter_complex", ";".join(graph),
+         "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(dst)])
+
+
 def has_subtitles_filter() -> bool:
     """Есть ли в ffmpeg фильтр subtitles (нужна библиотека libass)."""
     out = run([FFMPEG, "-hide_banner", "-filters"])
@@ -216,6 +234,27 @@ def transcribe(path: Path, language: str, hotwords: str = "") -> list[list]:
     log.info("Whisper: язык=%s (%.0f%%), слов=%d, текст: %s", info.language, info.language_probability * 100,
              len(words), "".join(w.word for w in words)[:300])
     return [[w.start, w.end, w.word] for w in words]
+
+
+def transcribe_gigaam(path: Path, language: str) -> list[list]:
+    """Распознаёт речь моделью GigaAM. Ответ в том же виде, что у Whisper: [[начало, конец, " слово"], ...]"""
+    import torch
+    from transformers import AutoModel  # импорт тут: тяжёлый, нужен только этому процессу
+
+    torch.set_num_threads(int(CPU_THREADS))
+    model = AutoModel.from_pretrained(GIGAAM_MODEL, revision=GIGAAM_REVISION, trust_remote_code=True, language="auto",
+                                      device="cpu").eval()
+    wav = path.with_name(f"{path.stem}_16k.wav")  # GigaAM читает wav, а исходник — видео
+    run([FFMPEG, "-y", "-i", str(path), "-vn", "-ac", "1", "-ar", "16000", str(wav)])
+    try:
+        with torch.no_grad():
+            result = model.transcribe_longform(str(wav), word_timestamps=True, fr_batch_size=1,
+                                               language=None if language == "auto" else language)
+    finally:
+        wav.unlink(missing_ok=True)
+    words = result["e2e"].words  # e2e: с заглавными буквами и знаками препинания, как у Whisper
+    log.info("GigaAM: слов=%d, текст: %s", len(words), " ".join(w.text for w in words)[:300])
+    return [[w.start, w.end, " " + w.text] for w in words]
 
 
 # ---------- 3. Музыка ----------
@@ -337,7 +376,7 @@ def _cached_cut(src: Path, workdir: Path, duration: float, notes: list) -> Path:
 
 
 def words_cache(base: Path, workdir: Path, opt: EditOptions, hot: str) -> Path:
-    return workdir / f"words_{base.stem}_{hashlib.md5(f'{WHISPER_MODEL}|{opt.language}|{hot}'.encode()).hexdigest()[:8]}.json"
+    return workdir / f"words_{base.stem}_{hashlib.md5(f'{ASR_ENGINE}|{WHISPER_MODEL}|{opt.language}|{hot}'.encode()).hexdigest()[:8]}.json"
 
 
 def _cached_words(base: Path, workdir: Path, opt: EditOptions, on_step) -> list:
@@ -347,11 +386,15 @@ def _cached_words(base: Path, workdir: Path, opt: EditOptions, on_step) -> list:
     if cache.exists():
         return json.loads(cache.read_text(encoding="utf-8"))
     on_step("💬 Распознаю речь...")
-    # отдельный процесс: после него вся память Whisper возвращается серверу, а если её не хватит — упадёт он, а не бот
-    code = subprocess.run([sys.executable, __file__, str(base), opt.language, hot, str(cache)]).returncode
-    if code != 0:
-        raise RuntimeError(f"не получилось распознать речь (код {code})")  # подробности уже в логе
-    return json.loads(cache.read_text(encoding="utf-8"))
+    # отдельный процесс: после него вся память модели возвращается серверу, а если её не хватит — упадёт он, а не бот
+    engines = ["gigaam", "whisper"] if ASR_ENGINE == "gigaam" else ["whisper"]
+    for engine in engines:
+        code = subprocess.run([sys.executable, __file__, str(base), opt.language, hot, str(cache), engine]).returncode
+        if code == 0:
+            return json.loads(cache.read_text(encoding="utf-8"))
+        if engine != engines[-1]:
+            log.warning("Распознавание %s упало (код %s), распознаю Whisper", engine, code)
+    raise RuntimeError(f"не получилось распознать речь (код {code})")  # подробности уже в логе
 
 
 def smart_clip(base: Path, workdir: Path, opt: EditOptions, on_step, notes: list):
@@ -528,10 +571,12 @@ def ai_cached(workdir: Path, name: str, payload: str, fn, default):
 ZOOMS = [0, 0.12, 0.05, 0.16]  # крупность по фразам: общий, крупнее, чуть крупнее, совсем крупно
 
 
-def zoom_expr(lines: list[list], length: float) -> str | None:
-    """Смена крупности на каждой фразе (как монтажёры режут «говорящую голову», чтобы картинка жила)."""
+def zoom_expr(lines: list[list], length: float, punches: list[float] = ()) -> str | None:
+    """Смена крупности на каждой фразе (как монтажёры режут «говорящую голову», чтобы картинка жила)
+    и толчок на ударных фразах: резко +6%, за 0.4 с плавно назад."""
     parts = [f"{ZOOMS[i % 4]}*between(t,{ln[0][0]:.2f},{ln[-1][1]:.2f})"
              for i, ln in enumerate(lines) if ZOOMS[i % 4]][:90]
+    parts += [f"0.06*between(t,{p:.2f},{p + 0.4:.2f})*pow(1-(t-{p:.2f})/0.4,2)" for p in punches][:20]
     return f"(1+{'+'.join(parts)})" if parts else None
 
 
@@ -718,6 +763,16 @@ def broll_fit(path: Path, w: int, h: int, tag: str) -> str:
         return f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1"
     return (f"split[ba{tag}][bb{tag}];[ba{tag}]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},boxblur=20:5[bbg{tag}];"
             f"[bb{tag}]scale={w}:{h}:force_original_aspect_ratio=decrease[bfg{tag}];[bbg{tag}][bfg{tag}]overlay=(W-w)/2:(H-h)/2,setsar=1")
+
+
+COUNT_FPS = 24  # кадров счётчика в секунду (12 кадров — полсекунды)
+
+
+def blur_edges(a: float, b: float, out: bool = True) -> str:
+    """Появление из размытия (и уход в размытие): два шага, сильное и слабое, по 0.08 с.
+    shortcut: размытие ступенькой, а не плавно — gblur не меняет силу по времени; плавно — через sendcmd."""
+    on = [(a, a + 0.08, 14), (a + 0.08, a + 0.16, 5)] + ([(b - 0.16, b - 0.08, 5), (b - 0.08, b, 14)] if out else [])
+    return ",".join(f"gblur=sigma={s}:enable='between(t,{x:.2f},{y:.2f})'" for x, y, s in on)
 
 
 def strip_emoji(text: str) -> str:
@@ -967,9 +1022,14 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     facts = []
     for a, b, text, note in cards:
         a = max(a, hook_end)  # дата прозвучала под заголовком — покажем сразу после него
-        if b - a >= 0.8 and not any(a < y and x < b for x, y in taken):
-            facts.append((a, b, slides.fact_card(workdir / f"fact_{len(facts)}.png", W, H, strip_emoji(text), strip_emoji(note),
-                                                 opt.sub_font)))
+        # между карточками пауза от 2 с: подряд они висят весь ролик и закрывают кадр (в примерах — редкие акценты)
+        if b - a >= 0.8 and not any(a < y and x < b for x, y in taken) and (not facts or a >= facts[-1][1] + 2.0):
+            text, note, k = strip_emoji(text), strip_emoji(note), len(facts)
+            frames = slides.count_frames(text)  # число набегает, как в роликах монтажёров
+            for i, t in enumerate(frames):
+                slides.fact_card(workdir / f"fact_{k}_{i:02d}.png", W, H, t, note, opt.sub_font, fit=text)
+            facts.append((a, b, workdir / f"fact_{k}_%02d.png" if frames else
+                          slides.fact_card(workdir / f"fact_{k}.png", W, H, text, note, opt.sub_font)))
             taken.append((a, b))
     if opt.facts and facts:
         notes.append(f"🗓 Даты и названия: {len(facts)}")
@@ -1000,7 +1060,13 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     # картинка приходит в ffmpeg только на время своего показа (быстрее, чем крутить её весь ролик)
     overlay_inputs = [(add_image(card, b - a + 0.1), a, b, lay) for card, a, b, lay in overlays]
     media_inputs = [add_image(m[0]) for m in media]
-    fact_inputs = [add_image(path, b - a + 0.1) for a, b, path in facts]
+    def add_frames(pattern: Path) -> int:
+        nonlocal n_inputs, inputs
+        inputs += ["-framerate", str(COUNT_FPS), "-i", str(pattern.resolve())]
+        n_inputs += 1
+        return n_inputs - 1
+
+    fact_inputs = [add_frames(path) if "%" in path.name else add_image(path, b - a + 0.1) for a, b, path in facts]
     intro_input = add_image(intro, INTRO_SEC + 0.1) if intro else None
     emoji_inputs = [add_image(e[0]) for e in emoji_events]
     music_idx = None
@@ -1040,7 +1106,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         vf += "," + COLOR_PRESETS.get(opt.color_preset, COLOR_PRESETS["bright"])
     zoom = ""
     if opt.autozoom:
-        z = zoom_expr(lines or (subs.build_lines(words, opt, start, end) if words else []), length)
+        z = zoom_expr(lines or (subs.build_lines(words, opt, start, end) if words else []), length, accents)
         if z:
             zoom = (f",scale=w='trunc({W}*{z}/2)*2':h='trunc({H}*{z}/2)*2':eval=frame,"
                     f"crop={W}:{H}:(iw-{W})/2:(ih-{H})/2")
@@ -1066,13 +1132,11 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         T, on = f"(t-{a:.2f})", f"enable='between(t,{a:.2f},{b:.2f})'"
         # затухания — до масштабирования: fade не терпит кадр, который меняет размер на ходу
         fade_in = "" if layout == "full" else f"fade=t=in:st={a:.2f}:d={0.12 if layout == 'card' else 0.2}:alpha=1,"
-        fades = f"{fade_in}fade=t=out:st={max(b - 0.15, a):.2f}:d=0.15:alpha=1"
+        fades = f"{blur_edges(a, b, out=layout != 'full')},{fade_in}fade=t=out:st={max(b - 0.15, a):.2f}:d=0.15:alpha=1"
         if layout in ("full", "behind"):
             # наезд: резко из 115% в 100%, потом медленно до 106% (как «эффект Кена Бёрнса»)
             z = f"if(lt({T},0.35),1.15-0.15*{T}/0.35,1+0.06*({T}-0.35)/{max(b - a - 0.35, 0.1):.2f})"
             fx = f",scale=w='trunc({W}*{z}/2)*2':h='trunc({H}*{z}/2)*2':eval=frame,crop={W}:{H}"
-            if layout == "full":  # на весь экран — вспышка белым (размер после crop уже постоянный)
-                fx += f",fade=t=in:st={a:.2f}:d=0.15:color=white"
             pos = "0:0"
         elif layout == "top":  # верхняя половина: выезжает сверху, человек съезжает вниз
             fx, pos = "", f"0:'-h*max(0,1-{T}/0.3)'"
@@ -1090,14 +1154,15 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         src = f"[{idx}:v]setpts=PTS-STARTPTS+{a:.2f}/TB," if p.suffix.lower() in VIDEO_EXT else f"[{idx}:v]"
         on = f"enable='between(t,{a:.2f},{b:.2f})'"
         if layout in ("full", "behind"):
-            flash = f",fade=t=in:st={a:.2f}:d=0.15:color=white" if layout == "full" else ""
-            vf += f";{src}{broll_fit(p, W, H, tag)}{flash}[p{tag}];[{last}][p{tag}]overlay=0:0:{on}[o{tag}]"
+            blur = f",{blur_edges(a, b, out=False)}" if layout == "full" else ""  # на весь экран — входит из размытия
+            vf += f";{src}{broll_fit(p, W, H, tag)}{blur}[p{tag}];[{last}][p{tag}]overlay=0:0:{on}[o{tag}]"
         elif layout == "top":
             down, last = speaker_down(last, tag, on)
-            vf += down + f";{src}{broll_fit(p, W, top_h, tag)}[p{tag}];[{last}][p{tag}]overlay=0:0:{on}[o{tag}]"
+            vf += down + f";{src}{broll_fit(p, W, top_h, tag)},{blur_edges(a, b)}[p{tag}];[{last}][p{tag}]overlay=0:0:{on}[o{tag}]"
         else:  # карточкой: небольшое окно сверху по центру
             pw, ph = int(W * 0.72) // 2 * 2, int(H * 0.35) // 2 * 2
             vf += (f";{src}scale={pw}:{ph}:force_original_aspect_ratio=decrease,pad=iw+12:ih+12:6:6:white,format=rgba,"
+                   f"{blur_edges(a, b)},"
                    f"fade=t=in:st={a:.2f}:d=0.25:alpha=1,fade=t=out:st={max(b - 0.2, a):.2f}:d=0.2:alpha=1[p{tag}];"
                    f"[{last}][p{tag}]overlay=(W-w)/2:'H*0.05-max(0,1-(t-{a:.2f})/0.25)*50':{on}[o{tag}]")
         last = f"o{tag}"
@@ -1108,7 +1173,8 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     for j, (idx, (a, b, _)) in enumerate(zip(fact_inputs, facts)):  # поверх человека: текст должен читаться целиком
         T = f"(t-{a:.2f})"
         s = f"if(lt({T},0.12),0.6+0.46*{T}/0.12,if(lt({T},0.22),1.06-0.06*({T}-0.12)/0.1,1))"
-        vf += (f";[{idx}:v]setpts=PTS-STARTPTS+{a:.2f}/TB,format=rgba,fade=t=in:st={a:.2f}:d=0.1:alpha=1,"
+        hold = f"tpad=stop_mode=clone:stop_duration={b - a + 0.1:.2f}," if "%" in facts[j][2].name else ""
+        vf += (f";[{idx}:v]{hold}setpts=PTS-STARTPTS+{a:.2f}/TB,format=rgba,{blur_edges(a, b)},fade=t=in:st={a:.2f}:d=0.1:alpha=1,"
                f"fade=t=out:st={max(b - 0.15, a):.2f}:d=0.15:alpha=1,scale=w='trunc(iw*{s}/2)*2':h=-2:eval=frame[f{j}];"
                f"[{last}][f{j}]overlay=(W-w)/2:H*0.07:enable='between(t,{a:.2f},{b:.2f})'[of{j}]")
         last = f"of{j}"
@@ -1191,5 +1257,6 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
 
 if __name__ == "__main__":  # распознавание речи отдельным процессом, запускает _cached_words
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    _src, _language, _hotwords, _out = sys.argv[1:]
-    Path(_out).write_text(json.dumps(transcribe(Path(_src), _language, _hotwords), ensure_ascii=False), encoding="utf-8")
+    _src, _language, _hotwords, _out, _engine = sys.argv[1:]
+    _words = transcribe_gigaam(Path(_src), _language) if _engine == "gigaam" else transcribe(Path(_src), _language, _hotwords)
+    Path(_out).write_text(json.dumps(_words, ensure_ascii=False), encoding="utf-8")

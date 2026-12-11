@@ -16,6 +16,11 @@ LOCAL_API_URL = os.getenv("LOCAL_API_URL", "").strip()
 
 # small / medium / large-v3-turbo / large-v3. Чем больше, тем точнее (особенно казахский), но медленнее.
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "large-v3-turbo")
+# whisper / gigaam. GigaAM (Сбер): на русском и казахском ошибается в 2–4 раза реже и в 4 раза быстрее,
+# но берёт ~5 ГБ памяти против ~2,3 ГБ у Whisper. Если GigaAM упадёт, ролик распознаёт Whisper.
+ASR_ENGINE = os.getenv("ASR_ENGINE", "whisper")
+GIGAAM_MODEL = "ai-sage/GigaAM-Multilingual-v2"
+GIGAAM_REVISION = "c21483b5e185ff32f6fb2e2c801f92f4e7fbfee8"  # закреплено: код модели запускается из её репозитория
 WORKERS = int(os.getenv("WORKERS", "1"))
 # потоки ffmpeg и Whisper: на сервере 2 vCPU, а контейнер видит все ядра машины — лишние потоки только съедают память
 CPU_THREADS = os.getenv("CPU_THREADS", "2")

@@ -3,6 +3,7 @@
 ИИ смотрит на присланный пример и описывает такой же слайд словами: фон, тексты, фигуры, где что стоит
 (ai.slide_design). Здесь описание проверяется (clean) и рисуется (render). Координаты — доли кадра от 0 до 1."""
 
+import re
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
@@ -75,10 +76,13 @@ def _fit_text(d: ImageDraw.ImageDraw, text: str, file: str, w: int, h: int, larg
         size = max(int(size * 0.94), 12)
 
 
-def _draw_text(img: Image.Image, text: str, file: str, box: tuple[int, int, int, int], color: str, align: str):
+def _draw_text(img: Image.Image, text: str, file: str, box: tuple[int, int, int, int], color: str, align: str,
+               fit: str = ""):
+    """fit — текст, по которому выбрать размер (кадры счётчика рисуются одним размером, без прыжков)."""
     x, y, w, h = box
     d = ImageDraw.Draw(img)
-    text, font = _fit_text(d, text, file, w, h)
+    largest = _fit_text(d, fit, file, w, h)[1].size if fit else 10_000
+    text, font = _fit_text(d, text, file, w, h, largest)
     ax = {"left": x, "center": x + w / 2, "right": x + w}[align]
     d.multiline_text((ax, y + h / 2), text, font=font, fill=color, align=align, spacing=font.size * 0.12,
                      anchor={"left": "lm", "center": "mm", "right": "rm"}[align])
@@ -111,13 +115,34 @@ def render(design: dict, dst: Path, W: int, H: int, ref: Path, frame: Path | Non
     return dst
 
 
-def fact_card(dst: Path, W: int, H: int, text: str, note: str, font: str) -> Path:
-    """Дата, цена или название крупно на белой карточке, под ним мелкое пояснение."""
+MONTHS = re.compile(r"январ|феврал|март|апрел|\bма[яй]|июн|июл|август|сентябр|октябр|ноябр|декабр|қаңтар|ақпан|"
+                    r"наурыз|сәуір|мамыр|маусым|шілде|тамыз|қыркүйек|қазан|қараша|желтоқсан", re.IGNORECASE)
+
+
+def count_frames(text: str, n: int = 12) -> list[str]:
+    """Тексты кадров счётчика: число набегает до итогового («85 млн» → 10, 31, …, 85). Пусто — считать нечего:
+    даты и годы не считаем (1947 набегающим выглядит странно), дробные тоже."""
+    m = re.search(r"\d(?:[\d \u00a0\u202f]*\d)?", text)
+    if not m or MONTHS.search(text) or re.match(r"[.,]\d", text[m.end():]):
+        return []
+    digits = re.sub(r"\D", "", m.group())
+    v = int(digits)
+    sep = next((c for c in m.group() if not c.isdigit()), "")
+    if v < 10 or (len(digits) == 4 and 1800 <= v <= 2100 and not sep):
+        return []
+    lo = 10 ** (len(digits) - 1)  # столько же цифр, сколько в итоге: карточка не меняет ширину
+    vals = [round(lo + (v - lo) * (1 - (1 - k / n) ** 3)) for k in range(1, n + 1)]  # быстро в начале, плавно к концу
+    return [text[:m.start()] + f"{x:,}".replace(",", sep) + text[m.end():] for x in vals]
+
+
+def fact_card(dst: Path, W: int, H: int, text: str, note: str, font: str, fit: str = "") -> Path:
+    """Дата, цена или название крупно на белой карточке, под ним мелкое пояснение.
+    fit — итоговый текст для кадров счётчика: размер карточки и шрифта берём по нему."""
     file = FONT_FILES.get(font, FONT_FILES["Montserrat"])
     cw, pad = int(W * 0.72) // 2 * 2, int(W * 0.05)
-    th, nh = int(H * (0.06 if len(text) <= 11 else 0.1)), int(H * 0.024) if note else 0
+    th, nh = int(H * (0.06 if len(fit or text) <= 11 else 0.1)), int(H * 0.024) if note else 0
     out = Image.new("RGBA", (cw, (th + nh + 2 * pad + (pad // 3 if note else 0)) // 2 * 2), "#FFFFFF")
-    _draw_text(out, text, file, (pad, pad, cw - 2 * pad, th), "#111111", "center")
+    _draw_text(out, text, file, (pad, pad, cw - 2 * pad, th), "#111111", "center", fit)
     if note:
         _draw_text(out, note, FONT_FILES["Montserrat Medium"], (pad, pad + th + pad // 3, cw - 2 * pad, nh), "#5A5F6B", "center")
     _rounded(out, int(cw * 0.06)).save(dst)

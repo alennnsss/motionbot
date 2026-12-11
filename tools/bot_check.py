@@ -70,8 +70,8 @@ def heard(workdir, ai_on: bool) -> list[str]:
     hints = []
 
     def fake_run(cmd, **_):
-        hints.append(cmd[-2])
-        Path(cmd[-1]).write_text("[]", encoding="utf-8")
+        hints.append(cmd[-3])  # аргументы: ... подсказки, файл ответа, движок
+        Path(cmd[-2]).write_text("[]", encoding="utf-8")
         return SimpleNamespace(returncode=0)
     with mock.patch.object(ai, "available", lambda *a: ai_on), mock.patch.object(editor.subprocess, "run", fake_run):
         editor._cached_words(Path("a.mp4"), Path(workdir), EditOptions(hotwords="Магжан"), lambda text: None)

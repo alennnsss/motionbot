@@ -62,8 +62,9 @@ class Session:
     user_id: int
     chat_id: int
     file_id: str
-    duration: float
+    duration: float  # при склейке — общая длина всех видео
     workdir: Path
+    extra: list = field(default_factory=list)  # file_id следующих видео: склеиваем с первым по порядку
     options: editor.EditOptions = field(default_factory=editor.EditOptions)
     quiz: list = field(default_factory=list)  # оставшиеся вопросы опроса
     awaiting_music: bool = False  # ждём ссылку или аудиофайл
@@ -262,6 +263,7 @@ MENU_TEXT = ("🤖 Самый быстрый путь — «ИИ смонтир�
              "начнёт монтаж.\n\n"
              "✍️ Или опиши ролик своими словами: «реклама кофейни, динамично, в конце призыв прийти».\n"
              "⚙️ Или выбери сам кнопками ниже.\n\n"
+             "🎞 Несколько видео? Пришли следующие сюда же — склею всё в один ролик.\n"
              "🔗 Есть сайт? Пришли ссылку — возьму с него название, преимущества и фото.")
 REF_NAMES = {"intro": "начального", "cta": "финального"}
 
@@ -760,6 +762,30 @@ async def on_video(message: Message):
             shutil.rmtree(workdir, ignore_errors=True)
             await message.answer("😔 Не смог открыть этот файл. Отправь его как видео, а не файлом.")
             return
+
+    old = sessions.get(message.from_user.id)
+    # ещё одно видео до начала монтажа (свежая сессия) — склеиваем с прошлым, а не начинаем заново
+    if (old and not old.busy and not old.has_result and not old.script and old.workdir.exists()
+            and time.time() - old.workdir.stat().st_ctime < 3600):
+        total = old.duration + duration
+        ok, reason, _ = db.check_quota(message.from_user.id, total)
+        if not ok:
+            if workdir:
+                shutil.rmtree(workdir, ignore_errors=True)
+            await message.answer(f"Склеенный ролик выйдет {total:.0f} сек. {reason}")
+            return
+        n = len(old.extra) + 1
+        if (old.workdir / "input.mp4").exists():  # первое видео пришло файлом и уже скачано
+            (old.workdir / "input.mp4").rename(old.workdir / "clip0.mp4")
+        if workdir:
+            (workdir / "input.mp4").rename(old.workdir / f"clip{n}.mp4")
+            shutil.rmtree(workdir, ignore_errors=True)
+        old.extra.append(media.file_id)
+        old.duration = total
+        await send_screen(old, f"🔗 Видео №{n + 1} добавлено — склею все {n + 1} по порядку ({total:.0f} сек). "
+                               "Начать заново — «✖️ Отмена».\n\n")
+        return
+
     ok, reason, _ = db.check_quota(message.from_user.id, duration)
     if not ok:
         if workdir:
@@ -1519,6 +1545,18 @@ async def handle_job(s: Session):
         if not src.exists():
             if s.script:
                 await asyncio.to_thread(scratch.build, s.script, s.workdir, s.options, on_step)
+            elif s.extra:
+                parts = [s.workdir / f"clip{i}.mp4" for i in range(len(s.extra) + 1)]
+                for part, file_id in zip(parts, [s.file_id, *s.extra]):
+                    if not part.exists():
+                        await download_video(file_id, part)
+                await set_status(f"🔗 Склеиваю {len(parts)} видео...")
+                joined = s.workdir / "joined.mp4"  # не сразу в input.mp4: оборванная склейка не должна сойти за готовую
+                await asyncio.to_thread(editor.concat, parts, joined)
+                joined.rename(src)
+                for part in parts:
+                    part.unlink()
+                s.extra = []  # всё уже в input.mp4; следующее присланное видео доклеится к нему как clip0
             else:
                 await download_video(s.file_id, src)
         result, notes = await asyncio.to_thread(editor.process, src, s.workdir, s.options, on_step)

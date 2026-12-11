@@ -7,3 +7,7 @@ work/
 previews/music/
 cache/
 voices/
+training/data/
+training/out/
+training/out-try/
+training/venv/
