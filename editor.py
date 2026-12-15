@@ -103,7 +103,7 @@ class EditOptions:
     intro_ref: str = ""  # картинка-пример: вместо плашки с заголовком — слайд на весь экран в таком же стиле
     audio_clean: bool = False  # шумоподавление и выравнивание громкости
     ai_plan: bool = False  # ИИ сам ставит перебивки по смыслу речи
-    facts: bool = False  # дата, цена, важное название звучат — появляются крупной карточкой над человеком
+    facts: bool = False  # дата, цена, важное название звучат — появляются крупно над человеком, с анимацией
     cta: bool = False  # завершающий слайд
     cta_text: str = ""  # пусто = придумает ИИ
     cta_bg: str = "black"
@@ -779,9 +779,6 @@ def broll_fit(path: Path, w: int, h: int, tag: str) -> str:
             f"[bb{tag}]scale={w}:{h}:force_original_aspect_ratio=decrease[bfg{tag}];[bbg{tag}][bfg{tag}]overlay=(W-w)/2:(H-h)/2,setsar=1")
 
 
-COUNT_FPS = 24  # кадров счётчика в секунду (12 кадров — полсекунды)
-
-
 def blur_edges(a: float, b: float, out: bool = True) -> str:
     """Появление из размытия (и уход в размытие): два шага, сильное и слабое, по 0.08 с.
     shortcut: размытие ступенькой, а не плавно — gblur не меняет силу по времени; плавно — через sendcmd."""
@@ -954,12 +951,6 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     plan_media, cards = ai_plan(workdir, opt, words, start, end, use_ai, on_step, notes, base)
     if opt.facts:  # свои карточки полнее, чем 1-3 из плана перебивок
         cards = fact_cards(words, workdir, opt, start, end, use_ai, on_step, notes)
-    use_ass = bool(lines or (hook_text and not intro))
-    if use_ass:
-        if not has_subtitles_filter():
-            raise RuntimeError("В ffmpeg нет фильтра subtitles (нужен libass). На macOS: brew install ffmpeg-full")
-        subs.write_ass(workdir / "subs.ass", lines, opt, W, H, keywords, "" if intro else hook_text)
-
     # --- фото ---
     if opt.photos and opt.photo_source == "auto" and not opt.photo_files:
         auto_photos(base, workdir, opt, on_step, notes, audio)
@@ -1040,15 +1031,17 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         a = max(a, hook_end)  # дата прозвучала под заголовком — покажем сразу после него
         # между карточками пауза от 2 с: подряд они висят весь ролик и закрывают кадр (в примерах — редкие акценты)
         if b - a >= 0.8 and not any(a < y and x < b for x, y in taken) and (not facts or a >= facts[-1][1] + 2.0):
-            text, note, k = strip_emoji(text), strip_emoji(note), len(facts)
-            frames = slides.count_frames(text)  # число набегает, как в роликах монтажёров
-            for i, t in enumerate(frames):
-                slides.fact_card(workdir / f"fact_{k}_{i:02d}.png", W, H, t, note, opt.sub_font, fit=text)
-            facts.append((a, b, workdir / f"fact_{k}_%02d.png" if frames else
-                          slides.fact_card(workdir / f"fact_{k}.png", W, H, text, note, opt.sub_font)))
+            text = strip_emoji(text)
+            facts.append((a, b, text, strip_emoji(note), slides.count_frames(text)))  # число набегает, как в роликах монтажёров
             taken.append((a, b))
     if opt.facts and facts:
         notes.append(f"🗓 Даты и названия: {len(facts)}")
+    use_ass, shades = bool(lines or facts or (hook_text and not intro)), []
+    if use_ass:
+        if not has_subtitles_filter():
+            raise RuntimeError("В ffmpeg нет фильтра subtitles (нужен libass). На macOS: brew install ffmpeg-full")
+        bottoms = subs.write_ass(workdir / "subs.ass", lines, opt, W, H, keywords, "" if intro else hook_text, facts=facts)
+        shades = [slides.fact_shade(workdir / f"fact_{i}.png", W, y) for i, y in enumerate(bottoms)]
 
     # человек поверх фото «за человеком» и карточек: фото не закрывают лицо
     matte = [(a, b) for _, a, b, lay in overlays if lay in ("behind", "card")] + \
@@ -1068,13 +1061,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     # картинка приходит в ffmpeg только на время своего показа (быстрее, чем крутить её весь ролик)
     overlay_inputs = [(add_image(card, b - a + 0.1), a, b, lay) for card, a, b, lay in overlays]
     media_inputs = [add_image(m[0]) for m in media]
-    def add_frames(pattern: Path) -> int:
-        nonlocal n_inputs, inputs
-        inputs += ["-framerate", str(COUNT_FPS), "-i", str(pattern.resolve())]
-        n_inputs += 1
-        return n_inputs - 1
-
-    fact_inputs = [add_frames(path) if "%" in path.name else add_image(path, b - a + 0.1) for a, b, path in facts]
+    fact_inputs = [add_image(path, f[1] - f[0] + 0.1) for path, f in zip(shades, facts)]
     intro_input = add_image(intro, INTRO_SEC + 0.1) if intro else None
     music_idx = None
     if music:
@@ -1168,13 +1155,10 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         on = "+".join(f"between(t,{a:.2f},{b:.2f})" for a, b in matte)
         vf += f";[{last}][person]overlay=0:0:enable='{on}'[pm]"
         last = "pm"
-    for j, (idx, (a, b, _)) in enumerate(zip(fact_inputs, facts)):  # поверх человека: текст должен читаться целиком
-        T = f"(t-{a:.2f})"
-        s = f"if(lt({T},0.12),0.6+0.46*{T}/0.12,if(lt({T},0.22),1.06-0.06*({T}-0.12)/0.1,1))"
-        hold = f"tpad=stop_mode=clone:stop_duration={b - a + 0.1:.2f}," if "%" in facts[j][2].name else ""
-        vf += (f";[{idx}:v]{hold}setpts=PTS-STARTPTS+{a:.2f}/TB,format=rgba,{blur_edges(a, b)},fade=t=in:st={a:.2f}:d=0.1:alpha=1,"
-               f"fade=t=out:st={max(b - 0.15, a):.2f}:d=0.15:alpha=1,scale=w='trunc(iw*{s}/2)*2':h=-2:eval=frame[f{j}];"
-               f"[{last}][f{j}]overlay=(W-w)/2:H*0.07:enable='between(t,{a:.2f},{b:.2f})'[of{j}]")
+    for j, (idx, (a, b, *_)) in enumerate(zip(fact_inputs, facts)):  # поверх человека: текст должен читаться целиком
+        vf += (f";[{idx}:v]setpts=PTS-STARTPTS+{a:.2f}/TB,format=rgba,fade=t=in:st={a:.2f}:d=0.25:alpha=1,"
+               f"fade=t=out:st={max(b - 0.25, a):.2f}:d=0.25:alpha=1[f{j}];"
+               f"[{last}][f{j}]overlay=0:0:enable='between(t,{a:.2f},{b:.2f})'[of{j}]")
         last = f"of{j}"
     if last:
         vf += f";[{last}]null"

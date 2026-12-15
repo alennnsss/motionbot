@@ -46,7 +46,7 @@ with tempfile.TemporaryDirectory() as tmp:
     wd.mkdir()
     out, notes = editor.process(T / "base.mp4", wd, editor.EditOptions(aspect="9:16", subtitles=True, ai_plan=True))
     assert "🎬 План ИИ: перебивок 1, карточек 1" in notes, notes
-    assert (wd / "fact_0.png").exists()  # карточка плана рисуется так же, как даты и названия
+    assert "с 1947 года".split()[1] in (wd / "subs.ass").read_text(encoding="utf-8")  # карточка плана рисуется так же, как даты и названия
     red = editor.run([FFMPEG, "-v", "error", "-ss", "1", "-i", str(out), "-frames:v", "1", "-vf", "crop=8:8:0:0",
                       "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])  # на 1-й секунде — красная перебивка на весь экран
     r, g, b = (ord(c) for c in red.stdout[:3])
@@ -92,7 +92,8 @@ with tempfile.TemporaryDirectory() as tmp:
         aspect="9:16", facts=True, hook=True, hook_text="Дом", intro_ref=ref, cta=True, cta_text="Звони", cta_ref=ref))
     assert "🗓 Даты и названия: 1" in notes and sum("По твоему примеру" in n for n in notes) == 2, notes
     assert 8.5 < editor.get_duration(out) < 9.5 and pixel(out, 1, 100, 1000) > 230 and pixel(out, 8, 100, 1000) > 230
-    assert pixel(out, 4, 130, 110) > 230 > pixel(out, 2.7, 130, 110), "карточка с датой не там"
+    ass = (wd / "subs.ass").read_text(encoding="utf-8")
+    assert "1947" in ass and "год" in ass and pixel(out, 5, 20, 20) < pixel(out, 2.7, 20, 20) * 0.7, "дата без затемнения или не там"
     assert editor.slides.clean({"elements": [{"type": "rect"}]}) is None
     small = editor.shrink(out, 0.5)
     assert small.stat().st_size < 0.6 * 1024 * 1024, small.stat().st_size

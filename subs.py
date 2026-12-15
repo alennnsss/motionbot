@@ -202,14 +202,83 @@ def _place(words: list[str], rows: list[list[int]], fonts: list[str], sizes: lis
     return at
 
 
+FACT_FPS = 30  # столько же кадров, сколько в готовом ролике
+
+
+def fact_events(a: float, b: float, text: str, note: str, frames: list[str], font: str, accent: str,
+                W: int, H: int) -> tuple[list[tuple], int]:
+    """Дата, цена или название вверху кадра, без плашки: слова по очереди выезжают из-под невидимой линии, число набегает
+    (frames — тексты по кадрам из slides.count_frames), под процентами заполняется шкала, под остальным растёт черта.
+    Возвращает события и нижнюю границу блока. Движение — по событию на кадр: \\move в ASS только равномерный."""
+    if font.endswith(("Medium", "Light")):
+        font = "MB Montserrat"  # тонкие буквы на живом видео теряются
+    bold = 0 if font.endswith("Black") else 1
+    avail, top = W * 0.86, H * 0.075
+    words, note = _clean(text).split(), _clean(note)
+    counted = [_clean(f).split() for f in frames]
+    size = max(fit_size([" ".join(words)], font, H * 0.085, avail, headroom=1.0), H * 0.055)  # в одну строку, длинное — в две
+    size = fit_size(words, font, size, avail, headroom=1.0)
+    while len(_wrap(" ".join(words), font, size, avail)) > 2:
+        size *= 0.94
+    leave = b - 0.22  # с этого момента слова уезжают вверх
+    events = []
+
+    def rise(word: str, x: float, row_top: float, fs: float, face: str, begin: float, color: str, j: int | None = None):
+        low, high = row_top + fs * ROW_HEIGHT, row_top - fs * 0.04
+        y = row_top + fs * ROW_HEIGHT / 2
+        step = 1 / FACT_FPS
+        n_in = max(int(0.4 * FACT_FPS), len(counted) if j is not None else 0)
+        shots = [(begin + i * step, begin + (i + 1) * step, fs * 1.1 * max(1 - (i + 1) / (0.4 * FACT_FPS), 0) ** 3,
+                  counted[min(i, len(counted) - 1)][j] if j is not None and counted else word) for i in range(n_in)]
+        shots = [s for s in shots if s[1] <= leave]
+        shots.append((shots[-1][1] if shots else begin, leave, 0, word))
+        n_out = round((b - leave) * FACT_FPS)
+        step = (b - leave) / n_out
+        shots += [(leave + i * step, leave + (i + 1) * step, -fs * 1.1 * ((i + 1) / n_out) ** 3, word) for i in range(n_out)]
+        for t0, t1, dy, shown in shots:
+            if t1 > t0:
+                events.append((t0, t1, "Plate", f"{{\\an4\\pos({x:.0f},{y + dy:.1f})\\clip(0,{high:.0f},{W},{low:.0f})\\fn{face}"
+                               f"\\b{bold if face == font else 0}\\fs{fs:.0f}\\c{color}}}{shown}", 3))
+
+    j, y = 0, top
+    for line in _wrap(" ".join(words), font, size, avail):
+        x = (W - text_width(line, font, size)) / 2
+        for word in line.split():
+            rise(word, x, y, size, font, a + 0.07 * j, "&H00FFFFFF", j)
+            x += text_width(word + " ", font, size)
+            j += 1
+        y += size * ROW_HEIGHT
+    y += H * 0.014
+    share = re.search(r"(?<![\d.,])(\d{1,3})(?:[.,]\d+)?\s*%", text)
+    share = int(share.group(1)) if share and int(share.group(1)) <= 100 else None
+    bw, bh = int(W * (0.6 if share is not None else 0.16)), max(int(H * (0.008 if share is not None else 0.004)), 3)
+    bar = f"m 0 0 l {bw} 0 {bw} {bh} 0 {bh}"
+    x, t0 = (W - bw) / 2, a + 0.12
+    if share is not None:
+        events.append((t0, b, "Plate", f"{{\\an7\\pos({x:.0f},{y:.0f})\\1a&HB0&\\c&H00FFFFFF\\fad(150,150)\\p1}}{bar}", 3))
+    events.append((t0, b, "Plate", f"{{\\an7\\pos({x:.0f},{y:.0f})\\c{accent}\\fscx0\\t(0,{700 if share is not None else 350},0.4,"
+                   f"\\fscx{100 if share is None else share})\\fad(0,150)\\p1}}{bar}", 4))
+    y += bh + H * 0.012
+    if note:
+        face, fs = "MB Montserrat Medium", H * 0.026
+        fs *= min(avail / text_width(note, "MB Montserrat Medium", fs), 1)
+        x = (W - text_width(note, face, fs)) / 2
+        for i, word in enumerate(note.split()):
+            rise(word, x, y, fs, face, a + 0.22 + 0.05 * i, "&H00FFFFFF")
+            x += text_width(word + " ", face, fs)
+        y += fs * ROW_HEIGHT
+    return events, int(y)
+
+
 ROW_HEIGHT = 1.04  # высота строки в размерах шрифта
 SERIF_FONT, SERIF_K = "MB Playfair Italic", 1.75  # акцентное слово «журнального» стиля: шрифт и во сколько раз крупнее
 
 
 def write_ass(path, lines: list[list], opt, W: int, H: int, keywords: dict | None = None,
-              hook_text: str = "", hook_dur: float = 2.5) -> None:
+              hook_text: str = "", hook_dur: float = 2.5, facts: list = ()) -> list[int]:
     """keywords: {(номер строки, номер слова): True или эмоция из EMOTIONS} — слова, которые красим акцентным
-    цветом или анимируем по эмоции."""
+    цветом или анимируем по эмоции.
+    facts: [(начало, конец, текст, пояснение, кадры счётчика)]. Возвращает нижнюю границу каждого факта в пикселях."""
     k = H / 288
     size = SUB_SIZES.get(opt.sub_size, 14) * k
     try:
@@ -313,7 +382,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     if hook_text:
         events += plate(0, hook_dur, hook_text.upper(), font, size * 0.9, accent, box_text, W, H * 0.1, 2)
 
+    bottoms = []
+    for a, b, text, note, frames in facts:
+        shown, bottom = fact_events(a, b, text, note, frames, font, accent, W, H)
+        events += shown
+        bottoms.append(bottom)
+
     with open(path, "w", encoding="utf-8") as f:
         f.write(head)
         for t0, t1, style, text, layer in events:
             f.write(f"Dialogue: {layer},{_time(t0)},{_time(t1)},{style},,0,0,0,,{text}\n")
+    return bottoms

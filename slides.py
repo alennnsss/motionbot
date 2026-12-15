@@ -1,4 +1,4 @@
-"""Слайды по примеру клиента и карточки с датами и названиями: рисуем картинку (PIL), в ролик её ставит editor.
+"""Слайды по примеру клиента и затемнение под датами и названиями: рисуем картинку (PIL), в ролик её ставит editor.
 
 ИИ смотрит на присланный пример и описывает такой же слайд словами: фон, тексты, фигуры, где что стоит
 (ai.slide_design). Здесь описание проверяется (clean) и рисуется (render). Координаты — доли кадра от 0 до 1."""
@@ -130,20 +130,18 @@ def count_frames(text: str, n: int = 12) -> list[str]:
     sep = next((c for c in m.group() if not c.isdigit()), "")
     if v < 10 or (len(digits) == 4 and 1800 <= v <= 2100 and not sep):
         return []
-    lo = 10 ** (len(digits) - 1)  # столько же цифр, сколько в итоге: карточка не меняет ширину
+    lo = 10 ** (len(digits) - 1)  # столько же цифр, сколько в итоге: текст не меняет ширину
     vals = [round(lo + (v - lo) * (1 - (1 - k / n) ** 3)) for k in range(1, n + 1)]  # быстро в начале, плавно к концу
     return [text[:m.start()] + f"{x:,}".replace(",", sep) + text[m.end():] for x in vals]
 
 
-def fact_card(dst: Path, W: int, H: int, text: str, note: str, font: str, fit: str = "") -> Path:
-    """Дата, цена или название крупно на белой карточке, под ним мелкое пояснение.
-    fit — итоговый текст для кадров счётчика: размер карточки и шрифта берём по нему."""
-    file = FONT_FILES.get(font, FONT_FILES["Montserrat"])
-    cw, pad = int(W * 0.72) // 2 * 2, int(W * 0.05)
-    th, nh = int(H * (0.06 if len(fit or text) <= 11 else 0.1)), int(H * 0.024) if note else 0
-    out = Image.new("RGBA", (cw, (th + nh + 2 * pad + (pad // 3 if note else 0)) // 2 * 2), "#FFFFFF")
-    _draw_text(out, text, file, (pad, pad, cw - 2 * pad, th), "#111111", "center", fit)
-    if note:
-        _draw_text(out, note, FONT_FILES["Montserrat Medium"], (pad, pad + th + pad // 3, cw - 2 * pad, nh), "#5A5F6B", "center")
-    _rounded(out, int(cw * 0.06)).save(dst)
+def fact_shade(dst: Path, W: int, bottom: int) -> Path:
+    """Мягкое затемнение верха кадра под фактом вместо плашки: белый текст читается и на светлой стене."""
+    h = int(bottom * 1.6) // 2 * 2
+    ramp = [min(max((h - y) / (h - bottom * 0.8), 0), 1) for y in range(h)]
+    alpha = Image.new("L", (1, h))
+    alpha.putdata([int(165 * r * r * (3 - 2 * r)) for r in ramp])
+    out = Image.new("RGBA", (W, h), "#000000")
+    out.putalpha(alpha.resize((W, h)))
+    out.save(dst)
     return dst

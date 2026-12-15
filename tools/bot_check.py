@@ -162,6 +162,12 @@ for name, (_, preset) in bot.subs.PRESETS.items():
             x, y = map(int, re.search(r"\\(?:pos|move)\((\d+),(\d+)", line).groups())
             assert 0 < x < 720 and 0 < y < 1280, (name, line)
         assert "\\1a&H80&" not in events[0], (name, events[0])
+# факт: внутри кадра, события идут без дыр и не позже конца, шкала — только у процентов
+for fact in ("70% выручки", "Harvard Mark II", "Министерство здравоохранения РК", "12 500 ₸"):
+    events, bottom = bot.subs.fact_events(1, 1.9, fact, "пояснение из сказанного", bot.editor.slides.count_frames(fact), "MB Montserrat", "&H00FFFFFF", 720, 1280)
+    assert 0 < bottom < 1280 * 0.3 and all(1 <= t0 < t1 <= 1.9 + 1e-6 for t0, t1, *_ in events), (fact, bottom)
+    assert all(0 <= int(re.search(r"\\pos\((-?\d+)", e[3]).group(1)) < 720 for e in events), fact
+    assert any(e[3].endswith("}" + fact.split()[0]) for e in events) and ("\\fscx70" in str(events).replace("\\\\", "\\")) == ("%" in fact), fact
 # поиск фото идёт параллельно, но порядок результатов — как у запросов
 assert editor.parallel(lambda x: (time.sleep(0.1 * (3 - x)), x)[1], range(3)) == [0, 1, 2]
 print("ok: импорт, меню, правки, проверка ответов ИИ, образцы плана, поиск фото с проверкой")
