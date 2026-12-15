@@ -1,10 +1,11 @@
 """Анимированные субтитры в формате ASS (их рисует ffmpeg через libass).
 
-Анимации: pop (выпрыгивают), karaoke (подсветка текущего слова), typewriter (слова появляются по одному),
-fade (плавно), none. Плюс ключевые слова цветом, хук-заголовок в начале ролика.
+Каждое слово — отдельное событие на своём месте (_place). Анимации — ANIMATIONS, готовые стили — PRESETS.
+Плюс ключевые слова цветом, хук-заголовок в начале ролика.
 """
 
 import re
+import struct
 from functools import lru_cache
 
 from PIL import ImageFont
@@ -13,60 +14,44 @@ import styles
 from config import FONTS_DIR
 
 SUB_SIZES = {"S": 11, "M": 14, "L": 18, "XL": 22}  # размер при высоте кадра 288, дальше масштабируем
-ALIGN = {"bottom": 2, "center": 5, "top": 8}
-ANIMATIONS = ["pop", "karaoke", "duo", "typewriter", "slide", "bounce", "blur", "fade", "none"]
+ANIMATIONS = ["focus", "reveal", "impact", "serif", "soft", "none"]
 ANIMATION_NAMES = {  # подписи для кнопок и картинки-примера
-    "pop": "💥 Выпрыгивают", "karaoke": "🎤 Караоке", "duo": "🔠 Акцент: большое слово",
-    "typewriter": "⌨️ По одному слову", "slide": "⬆️ Выезжают снизу", "bounce": "🏀 Пружинка", "blur": "🌫 Из размытия",
-    "fade": "✨ Плавно", "none": "Без анимации",
+    "focus": "🎤 Подсветка по голосу", "reveal": "💬 Слово за словом", "impact": "🔥 Удар на слове",
+    "serif": "✒️ Журнальный акцент", "soft": "🤍 Мягкое появление", "none": "Без анимации",
 }
 
-# Готовые стили одной кнопкой: (название, настройки)
+# Готовые стили одной кнопкой: (название, настройки). Клиент не любит фон и ореол под буквами — их нет нигде.
 PRESETS = {
-    # три стиля по референсам агентств: без жирной обводки, мягкая тень, сдержанный синий акцент
-    "reels": ("🎤 Как в Reels", dict(sub_font="Montserrat Medium", sub_color="white", sub_hl_color="#6E8BFF",
-                                     sub_size="M", sub_style="outline", sub_anim="karaoke", sub_words=3, sub_pos="bottom")),
-    "headline": ("🔠 Крупный акцент", dict(sub_font="Montserrat Medium", sub_color="white", sub_hl_color="#6E8BFF",
-                                          sub_size="L", sub_style="outline", sub_anim="duo", sub_words=3, sub_pos="bottom")),
+    "focus": ("🎤 Подсветка", dict(sub_font="Montserrat Medium", sub_color="white", sub_hl_color="#6E8BFF", sub_size="M",
+                                  sub_style="outline", sub_anim="focus", sub_words=4, sub_pos="bottom")),
+    "reveal": ("💬 Слово за словом", dict(sub_font="Golos", sub_color="white", sub_hl_color="gold", sub_size="M",
+                                         sub_style="outline", sub_anim="reveal", sub_words=4, sub_pos="bottom")),
+    "impact": ("🔥 Ударный", dict(sub_font="Montserrat Black", sub_color="white", sub_hl_color="yellow", sub_size="L",
+                                 sub_style="caps", sub_anim="impact", sub_words=3, sub_pos="bottom")),
+    "serif": ("✒️ Журнальный", dict(sub_font="Montserrat Medium", sub_color="white", sub_hl_color="beige", sub_size="M",
+                                   sub_style="outline", sub_anim="serif", sub_words=4, sub_pos="bottom")),
+    "single": ("☝️ Одно слово", dict(sub_font="Oswald", sub_color="white", sub_hl_color="lime", sub_size="XL",
+                                    sub_style="caps", sub_anim="reveal", sub_words=1, sub_pos="bottom")),
     "thin": ("🤍 Тонкий", dict(sub_font="Montserrat Light", sub_color="white", sub_hl_color="white", sub_size="M",
-                              sub_style="caps", sub_anim="fade", sub_words=2, sub_pos="bottom")),
-    "bold": ("🔥 Жирный жёлтый", dict(sub_font="Montserrat", sub_color="white", sub_hl_color="yellow", sub_size="L",
-                                     sub_style="caps", sub_anim="karaoke", sub_words=3, sub_pos="center")),
-    "hormozi": ("💥 Блогер", dict(sub_font="Exo 2", sub_color="white", sub_hl_color="green", sub_size="XL",
-                                   sub_style="caps", sub_anim="pop", sub_words=1, sub_pos="center")),
-    # как у агентств: мелкий белый текст внизу, одно слово цветом бренда, без обводки-неона
-    "clean": ("🏠 Чистый", dict(sub_font="Montserrat", sub_color="white", sub_hl_color="#C8643C", sub_size="S",
-                                sub_style="outline", sub_anim="fade", sub_words=4, sub_pos="bottom")),
-    "minimal": ("🤍 Минимал", dict(sub_font="Golos", sub_color="white", sub_hl_color="white", sub_size="M",
-                                   sub_style="outline", sub_anim="slide", sub_words=3, sub_pos="bottom")),
-    "neon": ("🌈 Неон", dict(sub_font="Rubik", sub_color="cyan", sub_hl_color="pink", sub_size="L",
-                             sub_style="outline", sub_anim="karaoke", sub_words=3, sub_pos="center")),
-    "story": ("✍️ Рукописный", dict(sub_font="Caveat", sub_color="white", sub_hl_color="orange", sub_size="XL",
-                                    sub_style="outline", sub_anim="pop", sub_words=3, sub_pos="bottom")),
-    "premium": ("🤎 Премиум", dict(sub_font="Golos", sub_color="white", sub_hl_color="orange", sub_size="S",
-                                  sub_style="outline", sub_anim="typewriter", sub_words=3, sub_pos="bottom")),
-    "fun": ("🎉 Весёлый", dict(sub_font="Comfortaa", sub_color="white", sub_hl_color="pink", sub_size="L",
-                               sub_style="caps", sub_anim="pop", sub_words=1, sub_pos="center")),
+                              sub_style="caps", sub_anim="soft", sub_words=2, sub_pos="bottom")),
 }
 
 
 # Эмоциональные слова: свой цвет и движение. Шаги: (с, по мс от момента, когда слово прозвучало, масштаб %)
 EMOTIONS = {
-    "joy": ("#FFD400", [(0, 120, 135), (120, 220, 115)]),  # радость — подпрыгивает
-    "surprise": ("#FF8A00", [(0, 1, 50), (1, 110, 150), (110, 260, 120)]),  # удивление — резко вырастает
-    "anger": ("#FF3B30", [(0, 60, 128), (60, 120, 108), (120, 180, 128), (180, 240, 108), (240, 300, 120)]),  # злость — дрожит
-    "sad": ("#6FB3FF", [(0, 700, 90)]),  # грусть — медленно сжимается
-    "love": ("#FF5FA2", [(0, 120, 125), (120, 240, 106), (240, 360, 122), (360, 500, 112)]),  # любовь — бьётся как сердце
+    "joy": ("#FFD400", [(0, 120, 114), (120, 220, 106)]),  # радость — подпрыгивает
+    "surprise": ("#FF8A00", [(0, 110, 115), (110, 260, 108)]),  # удивление — вырастает
+    "anger": ("#FF3B30", [(0, 60, 112), (60, 120, 102), (120, 180, 112), (180, 240, 102), (240, 300, 107)]),  # злость — дрожит
+    "sad": ("#6FB3FF", [(0, 700, 92)]),  # грусть — медленно сжимается
+    "love": ("#FF5FA2", [(0, 120, 112), (120, 240, 102), (240, 360, 111), (360, 500, 105)]),  # любовь — бьётся как сердце
 }
 EMOTION_NAMES = {"joy": "радость", "surprise": "удивление", "anger": "злость", "sad": "грусть", "love": "любовь"}
 
 
-def emotion_tags(emotion: str, offset_ms: int | None) -> str:
-    """Теги ASS для эмоционального слова. offset_ms — когда слово звучит от начала строки; None — уже прозвучало."""
+def emotion_tags(emotion: str, offset_ms: int) -> str:
+    """Теги ASS для эмоционального слова. offset_ms — когда слово звучит от начала события."""
     color, steps = EMOTIONS[emotion]
     tags = "\\c" + ass_color(color)
-    if offset_ms is None:  # слово уже было в прошлых кадрах строки — сразу конечный вид, без повтора анимации
-        return tags + f"\\fscx{steps[-1][2]}\\fscy{steps[-1][2]}"
     return tags + "".join(f"\\t({offset_ms + a},{offset_ms + b},\\fscx{s}\\fscy{s})" for a, b, s in steps)
 
 
@@ -96,8 +81,8 @@ def build_lines(words: list, opt, start: float, end: float) -> list[list]:
     words = [w for w in words if start - 0.05 <= w[0] < end]
     n = max(1, min(opt.sub_words, MAX_WORDS))
     max_chars = MAX_CHARS.get(opt.sub_size, 22) * (0.85 if opt.sub_style == "caps" else 1)  # капс шире
-    if opt.sub_anim == "duo":  # мелкие слова и крупное стоят в разных строках — лимит на всю группу мягче
-        max_chars *= 1.7
+    if opt.sub_anim == "serif":  # главное слово стоит отдельной строкой — лимит на всю группу мягче
+        max_chars *= 1.5
     lines, chunk = [], []
     for w in words:
         width = sum(len(x[2]) + 1 for x in chunk) + len(w[2].strip())
@@ -114,10 +99,13 @@ def build_lines(words: list, opt, start: float, end: float) -> list[list]:
 @lru_cache(maxsize=32)
 def _font_k(font_name: str):
     """Шрифт PIL и множитель: ширина текста в пикселях libass = getlength(...) * k * размер.
-    libass подгоняет высоту (подъём + спуск) под размер шрифта, PIL — кегль, отсюда множитель."""
+    libass подгоняет под размер шрифта высоту usWinAscent + usWinDescent из таблицы OS/2, PIL — кегль, отсюда множитель."""
     file = next((f for _, n, f in styles.FONTS if n == font_name), "Montserrat.ttf")
-    font = ImageFont.truetype(str(FONTS_DIR / file), 100)
-    return font, 1 / sum(font.getmetrics())
+    data = (FONTS_DIR / file).read_bytes()
+    tables = {data[i:i + 4]: struct.unpack(">I", data[i + 8:i + 12])[0] for i in range(12, 12 + 16 * struct.unpack(">H", data[4:6])[0], 16)}
+    units = struct.unpack(">H", data[tables[b"head"] + 18:tables[b"head"] + 20])[0]
+    height = sum(struct.unpack(">HH", data[tables[b"OS/2"] + 74:tables[b"OS/2"] + 78]))
+    return ImageFont.truetype(str(FONTS_DIR / file), 100), units / height / 100
 
 
 def text_width(text: str, font_name: str, size: float, spacing: float = 0) -> float:
@@ -198,6 +186,26 @@ def apply_word_fixes(lines: list[list], replacements: list):
     lines[:] = [line for line in lines if line]
 
 
+def _place(words: list[str], rows: list[list[int]], fonts: list[str], sizes: list[float], spacing: float, W: int,
+           top: float) -> list[tuple[float, float]]:
+    """Центр каждого слова. Слова рисуются по отдельности: одно может вырасти или сменить цвет, соседи не сдвинутся."""
+    at = [(0.0, 0.0)] * len(words)
+    for row in rows:
+        widths = [text_width(words[i], fonts[i], sizes[i], spacing) for i in row]
+        gap = text_width(" ", fonts[row[0]], sizes[row[0]], spacing)
+        height = max(sizes[i] for i in row) * ROW_HEIGHT
+        x = (W - sum(widths) - gap * (len(row) - 1)) / 2
+        for i, w in zip(row, widths):
+            at[i] = (x + w / 2, top + height / 2)
+            x += w + gap
+        top += height
+    return at
+
+
+ROW_HEIGHT = 1.04  # высота строки в размерах шрифта
+SERIF_FONT, SERIF_K = "MB Playfair Italic", 1.75  # акцентное слово «журнального» стиля: шрифт и во сколько раз крупнее
+
+
 def write_ass(path, lines: list[list], opt, W: int, H: int, keywords: dict | None = None,
               hook_text: str = "", hook_dur: float = 2.5) -> None:
     """keywords: {(номер строки, номер слова): True или эмоция из EMOTIONS} — слова, которые красим акцентным
@@ -214,109 +222,92 @@ def write_ass(path, lines: list[list], opt, W: int, H: int, keywords: dict | Non
     except ValueError:
         accent = "&H0000E0FF"
     font = styles.FONT_NAMES.get(opt.sub_font, "MB Montserrat")
-    # фона и размытого ореола нет: только тонкий контур по буквам, иначе белый текст пропадает на светлом кадре
-    border = f"1,{0.55 * k:.1f},0"
-    outline_col = "&H50FFFFFF" if dark else "&H50000000"
-    bold = "0" if font.endswith(("Medium", "Light")) else "-1"  # у этих файлов своя толщина, синтетический bold портит
-    spacing = f"{(0.8 if opt.sub_style == 'caps' else 0.3) * k:.1f}"  # капс с разрядкой смотрится дороже
+    anim = opt.sub_anim if opt.sub_anim in ANIMATIONS else "focus"
+    caps = opt.sub_style == "caps"
+    # фона и размытого ореола нет: только контур по буквам, иначе белый текст пропадает на светлом кадре
+    edge = "FFFFFF" if dark else "000000"
+    border, edge_alpha = (1.5 * k, "00") if anim == "impact" else (0.6 * k, "38")
+    bold = "0" if font.endswith(("Medium", "Light", "Black")) else "-1"  # у этих файлов своя толщина, синтетический bold портит
+    spacing = round((0.5 if caps and font.endswith("Light") else 0.1) * k, 1)  # тонкий капс с разрядкой читается лучше
     margin_v = 0 if opt.sub_pos == "center" else int(45 * k)
-    try:  # текст на плашке: тёмный на светлой (жёлтой, белой), белый на тёмной
+    try:  # текст на плашке заголовка: тёмный на светлой (жёлтой, белой), белый на тёмной
         r, g, b = (int(styles.to_hex(opt.sub_hl_color)[i:i + 2], 16) for i in (1, 3, 5))
         box_text = "&H00111111" if 0.299 * r + 0.587 * g + 0.114 * b > 160 else "&H00FFFFFF"
     except ValueError:
         box_text = "&H00111111"
-    align = ALIGN.get(opt.sub_pos, 2)
 
     head = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {W}
 PlayResY: {H}
-WrapStyle: 0
+WrapStyle: 2
 ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{font},{size:.0f},{primary},{accent},{outline_col},&H90000000,{bold},0,0,0,100,100,{spacing},0,{border},{align},{int(18 * k)},{int(18 * k)},{margin_v},1
+Style: Default,{font},{size:.0f},{primary},{accent},&H{edge_alpha}{edge},&H90000000,{bold},0,0,0,100,100,{spacing},0,1,{border:.1f},0,5,0,0,0,1
 Style: Plate,{font},{size:.0f},{box_text},{box_text},&H00000000,&H00000000,{bold},0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     events = []
-    caps = opt.sub_style == "caps"
     keywords = keywords or {}
-    anim = opt.sub_anim if opt.sub_anim in ANIMATIONS else "pop"
-    # точка привязки строки (для анимаций с движением): по центру кадра, низ/центр/верх строки
-    x0 = W // 2
-    y0 = {2: H - margin_v, 5: H // 2, 8: margin_v}.get(align, H - margin_v)
-    restore = "{\\c" + primary + "}"  # вместо {\r}: \r сбросил бы и анимацию всей строки
-
-    def word_text(li: int, wi: int, w: list, current: bool = False, hidden: bool = False, t0: float = 0,
-                  ahead: bool = False) -> str:
-        """t0 — начало кадра субтитров (события): от него считаем, когда запустить анимацию эмоции."""
-        text = _clean(w[2].upper() if caps else w[2])
-        if hidden:
-            return "{\\alpha&HFF&}" + text + "{\\alpha&H00&}"
-        if ahead:  # ещё не прозвучало: серое (полупрозрачное), без ореола
-            return "{\\1a&H90&\\3a&HFF&}" + text + "{\\1a&H00&\\3a&H" + outline_col[2:4] + "&}"
-        emotion = keywords.get((li, wi))
-        if emotion in EMOTIONS:
-            offset = None if w[0] < t0 - 0.05 else int((w[0] - t0) * 1000)
-            return "{" + emotion_tags(emotion, offset) + "}" + text + "{\\c" + primary + "\\fscx100\\fscy100}"
-        if current:
-            return "{\\c" + accent + "}" + text + restore
-        if (li, wi) in keywords:
-            return "{\\c" + accent + "}" + text + restore
-        return text
-
-    effects = {
-        "pop": "{\\fscx70\\fscy70\\t(0,120,\\fscx105\\fscy105)\\t(120,200,\\fscx100\\fscy100)}",
-        "bounce": "{\\fscx30\\fscy30\\t(0,110,\\fscx118\\fscy118)\\t(110,190,\\fscx94\\fscy94)"
-                  "\\t(190,250,\\fscx100\\fscy100)}",
-        "fade": "{\\fad(150,100)}",
-        "slide": f"{{\\move({x0},{y0 + 22 * k:.0f},{x0},{y0},0,180)\\fad(120,60)}}",
-        "blur": "{\\blur14\\alpha&HFF&\\t(0,220,\\blur0\\alpha&H00&)}",
-    }
-
-    avail = W - 2 * int(18 * k)  # ширина кадра без полей стиля Default
+    avail = W * 0.88
     for li, line in enumerate(lines):
         line_start, line_end = line[0][0], line[-1][1]
         next_start = lines[li + 1][0][0] if li + 1 < len(lines) else line_end + 0.5
         line_end = max(line_end, min(next_start, line_end + 0.4))  # держим строку чуть дольше, без наложения
-        # крупный размер: уменьшаем строку, если её самое длинное слово не влезает в кадр
         shown = [_clean(w[2].upper() if caps else w[2]) for w in line]
-        emo = any(keywords.get((li, j)) in EMOTIONS for j in range(len(line)))
-        fs = fit_size(shown, font, size, avail, float(spacing), 1.35 if emo else 1.15)
-        fs_tag = f"{{\\fs{fs:.0f}}}" if fs < size - 0.5 else ""
+        # крупный размер: уменьшаем строку, если её самое длинное слово не влезает в кадр (запас — на рост слова)
+        fs = fit_size(shown, font, size, avail, spacing, 1.12)
+        fonts, sizes = [font] * len(line), [fs] * len(line)
+        big = None
+        if anim == "serif":  # главное слово: выбранное ИИ, иначе самое длинное; стоит своей строкой
+            big = next((j for j in range(len(line)) if (li, j) in keywords), max(range(len(line)), key=lambda j: len(shown[j])))
+            shown[big] = shown[big].strip(".,:;…").lower() if caps else shown[big].strip(".,:;…")
+            fonts[big], sizes[big] = SERIF_FONT, fit_size([shown[big]], SERIF_FONT, fs * SERIF_K, avail, 0, 1.05)
+        rows: list[list[int]] = [[]]
+        for j in range(len(line)):
+            width = sum(text_width(shown[i] + " ", fonts[i], sizes[i], spacing) for i in rows[-1])
+            if rows[-1] and (big in (j, j - 1) or width + text_width(shown[j], fonts[j], sizes[j], spacing) > avail):
+                rows.append([])
+            rows[-1].append(j)
+        height = sum(max(sizes[i] for i in row) * ROW_HEIGHT for row in rows)
+        top = {"top": margin_v, "center": (H - height) / 2}.get(opt.sub_pos, H - margin_v - height)
 
-        if anim in ("karaoke", "typewriter") and len(line) > 1:
-            for wi, w in enumerate(line):
-                t0 = line_start if wi == 0 else w[0]
-                t1 = line[wi + 1][0] if wi + 1 < len(line) else line_end
-                if anim == "karaoke":
-                    parts = [word_text(li, j, x, current=(j == wi), t0=t0, ahead=(j > wi)) for j, x in enumerate(line)]
-                else:
-                    parts = [word_text(li, j, x, hidden=(j > wi), t0=t0) for j, x in enumerate(line)]
-                events.append((t0, t1, "Default", fs_tag + " ".join(parts), 0))
-            continue
-
-        if anim == "duo" and len(line) > 1:  # маленькие слова сверху, последнее — крупно и цветом
-            small = " ".join(_clean(x[2]) for x in line[:-1])
-            big = _clean(line[-1][2].upper().strip(".,!?:;…"))
-            big_fs = fit_size([big], "MB Oswald", size * 2.6, avail, 0, 1.05)
-            text = (f"{{\\fs{fs * 0.8:.0f}\\c{accent}}}" + small
-                    + f"\\N{{\\fnMB Oswald\\b1\\fsp0\\fs{big_fs:.0f}\\c{primary}}}" + big)
-            events.append((line_start, line_end, "Default", effects["pop"] + text, 0))
-            continue
-
-        text = " ".join(word_text(li, j, x, t0=line_start) for j, x in enumerate(line))
-        if anim in ("karaoke", "duo") and keywords.get((li, 0)) not in EMOTIONS:  # одно слово — подсвечиваем
-            text = "{\\c" + accent + "}" + text
-            if anim == "duo":  # одно слово — сразу крупно, как вторая строка duo
-                big = _clean(line[0][2].upper().strip(".,!?:;…"))
-                big_fs = fit_size([big], "MB Oswald", size * 2.6, avail, 0, 1.05)
-                text = f"{{\\fnMB Oswald\\b1\\fsp0\\fs{big_fs:.0f}\\c{primary}}}" + big
-        events.append((line_start, line_end, "Default", fs_tag + effects.get(anim, effects["pop"] if anim == "duo" else "") + text, 0))
+        for j, (w, (x, y)) in enumerate(zip(line, _place(shown, rows, fonts, sizes, spacing, W, top))):
+            begins = w[0] if anim in ("reveal", "serif") and j else line_start
+            on = max(int((w[0] - begins) * 1000), 0)  # когда слово звучит, от начала его события
+            off = int(((line[j + 1][0] if j + 1 < len(line) else line_end) - begins) * 1000)
+            key = keywords.get((li, j))
+            if key is True and anim in ("focus", "impact"):  # тут цветом горит слово, которое звучит: второе цветное путает
+                key = None
+            tags = f"\\pos({x:.0f},{y:.0f})" + (f"\\fs{sizes[j]:.0f}" if abs(sizes[j] - size) > 0.5 else "")
+            if key in EMOTIONS:
+                tags += emotion_tags(key, on)
+            elif key or j == big:
+                tags += f"\\c{accent}"
+            if j == big:
+                tags += f"\\fn{SERIF_FONT}\\b0\\fsp0"
+            if anim in ("reveal", "serif"):  # слово поднимается на место, пока проявляется
+                tags = tags.replace(f"\\pos({x:.0f},{y:.0f})", f"\\move({x:.0f},{y + fs * 0.22:.0f},{x:.0f},{y:.0f},0,140)\\fad(110,0)")
+            elif anim == "soft":
+                tags += "\\fad(180,120)"
+            elif anim == "focus" and not key:  # ещё не прозвучало — полупрозрачное, звучит — цветом, прозвучало — обычное
+                if on:
+                    tags += f"\\1a&H80&\\3a&HA0&\\t({on},{on + 90},\\1a&H00&\\3a&H{edge_alpha}&\\c{accent})"
+                else:  # первое слово сразу яркое: иначе первый кадр строки пустой
+                    tags += f"\\c{accent}"
+                if j + 1 < len(line):
+                    tags += f"\\t({off},{off + 140},\\c{primary})"
+            elif anim == "focus" and on:
+                tags += f"\\1a&H80&\\3a&HA0&\\t({on},{on + 90},\\1a&H00&\\3a&H{edge_alpha}&)"
+            elif anim == "impact" and not key:
+                tags += f"\\t({on},{on + 60},\\c{accent}\\fscx107\\fscy107)"
+                if j + 1 < len(line):
+                    tags += f"\\t({off},{off + 80},\\c{primary}\\fscx100\\fscy100)"
+            events.append((begins, line_end, "Default", "{" + tags + "}" + shown[j], 0))
 
     # заголовок: сплошная скруглённая плашка цвета акцента, текст контрастный к ней
     if hook_text:
@@ -326,16 +317,3 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         f.write(head)
         for t0, t1, style, text, layer in events:
             f.write(f"Dialogue: {layer},{_time(t0)},{_time(t1)},{style},,0,0,0,,{text}\n")
-
-
-def emoji_position(opt, W: int, H: int, esize: int) -> tuple[str, str]:
-    """Где рисовать эмодзи: над строкой субтитров (координаты для overlay)."""
-    k = H / 288
-    size = SUB_SIZES.get(opt.sub_size, 14) * k
-    if opt.sub_pos == "top":
-        y = 45 * k + size * 1.4 + 10
-    elif opt.sub_pos == "center":  # под строкой, чтобы не закрывать лицо
-        y = H / 2 + size * 0.9 + 10
-    else:
-        y = H - 45 * k - size * 1.3 - esize - 10
-    return "(W-w)/2", f"{y:.0f}"

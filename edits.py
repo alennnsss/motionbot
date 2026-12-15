@@ -105,27 +105,23 @@ def apply_edits(text: str, o: EditOptions) -> list[str]:
         if re.search(r"(паразит|э-э|экань|мычан)", t):
             o.remove_fillers = not re.search(r"(верни|не убирай|оставь)", t)
             done.append("убираю слова-паразиты" if o.remove_fillers else "слова-паразиты оставляю")
-        if re.search(r"(зум|приближ|наезд)", t):
-            o.autozoom = not re.search(REMOVE, t)
-            done.append("автозум" if o.autozoom else "без автозума")
         if re.search(r"(шум|чище звук|звук чище|чистый звук|эхо)", t):
             o.audio_clean = not re.search(r"(верни|не трогай|оставь)", t)
             done.append("чищу звук" if o.audio_clean else "звук без обработки")
-        if re.search(r"(эмодзи|смайл|ключев\w* слов)", t):
+        if re.search(r"ключев\w* слов", t):
             o.sub_keywords = not re.search(REMOVE, t)
-            done.append("ключевые слова и эмодзи" if o.sub_keywords else "без эмодзи и выделения")
+            done.append("ключевые слова цветом" if o.sub_keywords else "без выделения слов")
         if re.search(r"(подсвет|выдел)", t):
             for pattern, color in COLOR_WORDS:
                 if re.search(pattern, t):
                     o.sub_hl_color = color
                     done.append(f"цвет подсветки: {color}")
                     break
-        anim = ("none" if re.search(r"без анимац", t) else "karaoke" if re.search(r"(караоке|подсвечива)", t)
-                else "duo" if re.search(r"(акцент|больш\w* слов\w* внизу|главн\w* слов\w* крупн)", t)
-                else "slide" if re.search(r"(выезжа|снизу вверх)", t) else "bounce" if re.search(r"пружин", t)
-                else "blur" if re.search(r"размыт", t)
-                else "pop" if re.search(r"(выпрыг|прыга)", t) else "typewriter" if re.search(r"(печата|по одному появл)", t)
-                else "fade" if sub_ctx and re.search(r"плавн", t) else None)
+        anim = ("none" if re.search(r"без анимац", t) else "focus" if re.search(r"(караоке|подсвечива)", t)
+                else "serif" if re.search(r"(журнал|с засечк|акцент|главн\w* слов\w* крупн)", t)
+                else "impact" if re.search(r"(ударн|выпрыг|прыга)", t)
+                else "reveal" if re.search(r"(печата|по одному появл|слово за слов|выезжа|снизу вверх)", t)
+                else "soft" if sub_ctx and re.search(r"(плавн|мягк)", t) else None)
         if anim:
             o.sub_anim, o.subtitles = anim, True
             done.append(f"анимация субтитров: {anim}")

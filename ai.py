@@ -9,10 +9,13 @@
 """
 
 import base64
+import io
 import json
 import logging
 import time
 import urllib.request
+
+from PIL import Image
 
 import slides
 import styles
@@ -121,6 +124,11 @@ def _ask_claude(system: str, user: str, timeout: int, examples: list | None, ima
         _key_bad_until = time.time() + 600
         log.error("Claude не принял ANTHROPIC_API_KEY: все функции ИИ выключены, поменяй ключ")
         raise
+    except anthropic.BadRequestError as e:
+        if "credit balance" in str(e):  # деньги кончились: честно говорим «ИИ недоступен», а не «фото не нашлись»
+            _key_bad_until = time.time() + 600
+            log.error("На счёте Claude кончились деньги: все функции ИИ выключены, пополни баланс")
+        raise
     if resp.stop_reason == "refusal":
         raise RuntimeError(f"Claude отказался отвечать: {resp.stop_details}")
     text = "".join(b.text for b in resp.content if b.type == "text")
@@ -156,16 +164,14 @@ FIELDS = {
     "sfx_track": " | ".join(f'"{n}"' for n in SFX_CHOICES) + ' — какой вжух; "ai" = ИИ сам выберет звук и моменты',
     "sfx_volume": '"low" | "mid" | "high"',
     "smart_cut": "bool — выбрать самый интересный кусок (вместе с max_len)",
-    "sub_anim": '"pop" (выпрыгивают) | "karaoke" (подсветка текущего слова) | '
-                '"duo" (маленькие слова + большое акцентное) | "typewriter" (по одному слову) | "slide" (выезжают снизу) | '
-                '"bounce" (пружинка) | "blur" (из размытия) | "fade" | "none"',
+    "sub_anim": '"focus" (подсветка по голосу) | "reveal" (слово за словом) | "impact" (удар цветом и размером) | '
+                '"serif" (главное слово крупным курсивом) | "soft" (мягко всей строкой) | "none"',
     "photo_style": '"card" (карточка сверху) | "top" (верхняя половина кадра) | "full" (на весь экран) — как показывать картинки',
     "term_images": "bool — сам показывать картинку/логотип, когда в речи звучит название (C++, Python, город)",
     "sub_hl_color": "цвет подсветки слов, как sub_color",
-    "sub_keywords": "bool — выделять важные слова цветом и ставить эмодзи",
+    "sub_keywords": "bool — выделять важные слова цветом",
     "sub_emotions": "bool — анимировать эмоциональные слова (радость прыгает, злость дрожит, любовь бьётся)",
     "remove_fillers": "bool — вырезать слова-паразиты (э-э, ну, короче)",
-    "autozoom": "bool — лёгкий наезд камеры на фразах",
     "audio_clean": "bool — убрать шум и выровнять громкость голоса",
     "hook": "bool — заголовок в первые секунды",
     "hook_text": "str — текст заголовка (пусто = придумать)",
@@ -330,6 +336,13 @@ def best_clip(words: list, max_len: float) -> tuple[float, float] | None:
 
 # ---------- 2б. План монтажа: перебивки и карточки ----------
 
+QUERY_RULES = (
+    "query — 2-4 слова на английском для фотостока: предмет, место или действие, которое можно сфотографировать и "
+    "сразу узнать. Бери то, о чём фраза на самом деле, а не первое попавшееся слово, и переводи смысл, а не буквы: "
+    "«поднять продажи» — \"shop customer paying\", а не \"lifting\". Без абстракций и настроений (success, growth, "
+    "happy). Нечего показать — фразу пропусти"
+)
+
 PLAN_SYSTEM = (
     "Ты монтажёр рекламных Reels для агентства. Тебе дают фразы ролика с номерами и временем. Реши, где показать "
     "перебивку вместо говорящего человека и где поставить инфо-карточку. Правила:\n"
@@ -337,8 +350,7 @@ PLAN_SYSTEM = (
     "- первая фраза — с перебивкой, если она про предмет (дом, товар, место), а не про человека;\n"
     "- layout \"full\" — на весь экран, когда фраза описывает то, что можно показать; \"top\" — сверху, "
     "когда человек объясняет, а картинка поясняет;\n"
-    "- query — 2-4 слова на английском для фотостока: конкретный предмет из фразы, а не абстракция и не настроение "
-    "(\"panoramic window\", а не \"large floor to ceiling windows morning view\");\n"
+    f"- {QUERY_RULES};\n"
     "- карточка — только для числа, даты, цены, термина, перевода или короткого перечисления (\"трубы, вентиляция, "
     "электрика\"; перебивку на эту фразу не ставь), до 5 слов и 40 знаков, на языке ролика, редко (1-3 на ролик);\n"
     "- интервью или отзыв (вопросы и ответы): перебивок нет или одна-две, вместо них карточки к главным ответам;\n"
@@ -399,7 +411,7 @@ def clean_plan(data: dict, sents: list[dict]) -> dict:
 
 # ---------- 2в. «ИИ смонтирует всё сам»: настройки, музыка, вжухи ----------
 
-AUTO_FIELDS = ["cut_silence", "remove_fillers", "subtitles", "sub_keywords", "sub_emotions", "autozoom", "audio_clean",
+AUTO_FIELDS = ["cut_silence", "remove_fillers", "subtitles", "sub_keywords", "sub_emotions", "audio_clean",
                "color", "color_preset", "fades", "aspect", "max_len", "hook", "hook_text", "cta", "cta_text", "cta_bg",
                "ai_plan", "facts", "music_volume", "sfx_volume"]  # музыка и вжухи есть всегда
 
@@ -539,31 +551,68 @@ def clean_whooshes(data: dict, sounds: list[str], sents: list[dict]) -> dict:
     return {"track": data.get("track") if data.get("track") in sounds else None, "phrases": phrases}
 
 
-def image_matches(path, query: str) -> bool | None:
-    """Показывает найденное фото модели, которая видит: правда ли на нём то, что искали.
-    None — проверить нечем (модели нет), тогда берём фото без проверки, как раньше."""
+def _small_jpg(path) -> str:
+    """Картинка для ИИ: до 640 пикселей, прозрачное — на сером (белый логотип на белом не виден)."""
+    with Image.open(path) as src:
+        img = src.convert("RGBA")
+    img.thumbnail((640, 640))
+    flat = Image.new("RGB", img.size, (128, 128, 128))
+    flat.paste(img, mask=img.getchannel("A"))
+    buf = io.BytesIO()
+    flat.save(buf, "JPEG", quality=85)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def pick_images(paths: list, query: str, said: str = "", logo: bool = False) -> list[int] | None:
+    """Модель сравнивает найденные картинки и возвращает номера подходящих, лучшая первой.
+    None — сравнить нечем (модели нет), тогда берём как нашлось."""
     if not available(OLLAMA_VISION_MODEL):
         return None
     data = ask_json(
-        "Ты проверяешь фото для перебивки в рекламном ролике. Ответь, видно ли на фото то, что описано в запросе, "
-        "как главный предмет кадра. Водяные знаки, коллажи, схемы и скриншоты — не подходят. Если в запросе имя "
-        "человека, не пытайся узнать его по лицу: подходит фото, где главный предмет — один человек. "
-        "Ответь JSON: {\"match\": true или false}.",
-        f"Запрос: {query}", timeout=60, model=OLLAMA_VISION_MODEL,
-        images=[base64.b64encode(open(path, "rb").read()).decode()],
-    )
-    return data.get("match") is True
+        "Ты монтажёр Reels и выбираешь картинку, которая появится, пока человек говорит фразу. Картинки пронумерованы по "
+        "порядку с 0. Оставь только те, по которым зритель без подписи поймёт, о чём речь: главный предмет кадра — "
+        "ровно то, что описано в запросе, и он не спорит со смыслом фразы (материал, эпоха, страна, профессия). "
+        + ("Логотип или официальное фото — лучший вариант. " if logo else
+           "Не подходят: водяные знаки, коллажи, схемы, скриншоты, рисунки, крупный чужой текст. Архивный снимок — только "
+           "если речь о прошлом. Из подходящих выше ставь современные, резкие, с хорошим светом и простой композицией. ")
+        + "Если в запросе имя человека, не пытайся узнать его по лицу: подходит фото, где главный предмет — один человек. "
+        "Сомневаешься — не бери: лучше без картинки, чем не по теме. "
+        "Ответь JSON: {\"good\": [номера подходящих, лучшая первой]}.",
+        f"Запрос: {query}" + (f"\nФраза: {said[:400]}" if said else "") + f"\nКартинок: {len(paths)}",
+        timeout=90, model=OLLAMA_VISION_MODEL, images=[_small_jpg(p) for p in paths])
+    return clean_numbers(data.get("good"), len(paths))
+
+
+def clean_numbers(value, n: int) -> list[int]:
+    """Номера от ИИ → только существующие, без повторов."""
+    return list(dict.fromkeys(i for i in value if type(i) is int and 0 <= i < n)) if isinstance(value, list) else []
+
+
+def place_photos(paths: list, sents: list[dict]) -> list[str]:
+    """Фото клиента без подписи → слова из речи, в момент которых показать каждое ("" — не подошло ни к чему)."""
+    data = ask_json(
+        "Ты монтажёр Reels. Клиент прислал свои фото к ролику, они пронумерованы по порядку с 0. Посмотри, что на каждом, "
+        "и найди в речи место, где говорят именно об этом. Дай word — 1-3 слова подряд ровно как в тексте, с них фото "
+        "появится. Два фото на одно место не ставь. Если фото ни к чему в речи не подходит, word — пустая строка. "
+        "Ответь JSON: {\"photos\": [{\"photo\": 0, \"word\": \"...\"}]}.",
+        _scene(sents, [])["user"], timeout=90, model=OLLAMA_VISION_MODEL or OLLAMA_MODEL, images=[_small_jpg(p) for p in paths])
+    words = [""] * len(paths)
+    for it in data.get("photos") if isinstance(data.get("photos"), list) else []:
+        if isinstance(it, dict) and clean_numbers([it.get("photo")], len(paths)) and isinstance(it.get("word"), str):
+            words[it["photo"]] = it["word"].strip()
+    return words
 
 
 # ---------- 3. Фото по смыслу речи ----------
 
-def photo_ideas(words: list, n: int = 4) -> list[tuple[str, str]]:
-    """Что показать на фото. Возвращает [(запрос на английском, слово из речи), ...]"""
+def photo_ideas(words: list) -> list[tuple[str, str]]:
+    """Что показать на фото. Возвращает [(запрос на английском, слова из речи), ...]"""
     text = "".join(w[2] for w in words).strip()
+    n = min(8, max(2, int((words[-1][1] - words[0][0]) / 7))) if words else 0  # одно фото на 7 секунд
     data = ask_json(
-        f"По расшифровке видео предложи {n} фото, которые красиво проиллюстрируют речь. Для каждого дай "
-        "короткий поисковый запрос на английском для фотостока и одно слово из речи (в той же форме, как в тексте), "
-        "в момент которого фото показать. Ответь JSON: {\"photos\": [{\"query\": \"...\", \"word\": \"...\"}]}.",
+        f"Ты монтажёр Reels. По расшифровке ролика выбери до {n} мест, где фото поможет зрителю понять речь, равномерно "
+        f"по ролику. Для каждого дай:\n- {QUERY_RULES};\n- word — 1-3 слова подряд из речи ровно как в тексте, в момент "
+        "которых фото показать.\nОтветь JSON: {\"photos\": [{\"query\": \"...\", \"word\": \"...\"}]}.",
         text[:4000],
     )
     ideas = []
@@ -573,38 +622,31 @@ def photo_ideas(words: list, n: int = 4) -> list[tuple[str, str]]:
     return ideas[:n]
 
 
-# ---------- 4. Ключевые слова + эмодзи в субтитрах ----------
+# ---------- 4. Ключевые слова в субтитрах ----------
 
-def emoji_list() -> list[str]:
-    from config import BASE_DIR
-    path = BASE_DIR / "emoji" / "list.txt"
-    return [line.split()[0] for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-
-
-def keywords(lines: list[str]) -> list[tuple[int, str, str, str]]:
-    """Важные и эмоциональные слова в строках субтитров. Возвращает [(номер строки, слово, эмодзи, эмоция)],
+def keywords(lines: list[str]) -> list[tuple[int, str, str]]:
+    """Важные и эмоциональные слова в строках субтитров. Возвращает [(номер строки, слово, эмоция)],
     эмоция — ключ subs.EMOTIONS или "" для обычного ключевого слова."""
-    allowed = emoji_list()
     numbered = "\n".join(f"{i}: {t}" for i, t in enumerate(lines))
     data = ask_json(
         "Ты делаешь субтитры для Reels. В каждой второй-третьей строке выбери ОДНО самое важное слово (как написано "
-        f"в строке) и подходящий эмодзи строго из списка: {' '.join(allowed)}. Не выбирай служебные слова. "
+        "в строке). Не выбирай служебные слова. "
         "Отдельно отметь слова, которые несут сильную эмоцию, и укажи её: joy (радость, восторг, «круто», «ура»), "
         "surprise (удивление, шок, «вау», «представьте»), anger (злость, возмущение, «бесит»), "
         "sad (грусть, сожаление, потеря), love (любовь, нежность, «обожаю»). Эмоциональных слов немного — "
         "только где эмоция правда есть, обычно 1 на 5-8 строк. У обычного ключевого слова emotion = \"\". "
-        "Ответь JSON: {\"items\": [{\"line\": номер, \"word\": \"слово\", \"emoji\": \"эмодзи\", \"emotion\": \"...\"}]}.",
+        "Ответь JSON: {\"items\": [{\"line\": номер, \"word\": \"слово\", \"emotion\": \"...\"}]}.",
         numbered[:6000],
     )
     result = []
     for it in data.get("items") or []:
         try:
-            line, word, emoji = int(it["line"]), str(it["word"]).strip(), str(it.get("emoji", "")).strip()
+            line, word = int(it["line"]), str(it["word"]).strip()
         except (KeyError, TypeError, ValueError):
             continue
         emotion = it.get("emotion") if it.get("emotion") in subs.EMOTIONS else ""
         if 0 <= line < len(lines) and word:
-            result.append((line, word, emoji if emoji in allowed else "", emotion))
+            result.append((line, word, emotion))
     return result
 
 

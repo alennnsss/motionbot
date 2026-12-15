@@ -1,2 +1,3 @@
-`selfie_segmenter.tflite` — модель MediaPipe Selfie Segmentation (Google, лицензия Apache 2.0), нужна для опции «Фото фоном за человеком».
-Источник: https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite
+`rvm_mobilenetv3_fp32.onnx` — Robust Video Matting (ByteDance), нужна, чтобы ставить фото за человеком. Лицензия GPL-3.0:
+на своём сервере использовать можно, но если отдавать программу другим людям, её код тоже придётся открыть под GPL.
+Источник: https://github.com/PeterL1n/RobustVideoMatting/releases/tag/v1.0.0

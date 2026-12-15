@@ -27,7 +27,7 @@ VOICES = {"denis": ("ru_RU-denis-medium", None, "ru", "русский, Дени�
           "kk_m": ("kk_KZ-issai-high", 1, "kk", "казахский, мужской"),
           "kk_f": ("kk_KZ-issai-high", 3, "kk", "казахский, женский")}
 W, H, FPS = 720, 1280, 30
-LEFT, TOP, BOX_W, BOTTOM = 56, 150, 608, 850  # ниже BOTTOM — субтитры и эмодзи
+LEFT, TOP, BOX_W, BOTTOM = 56, 150, 608, 850  # ниже BOTTOM — субтитры
 PAUSE = 0.35  # тишина между сценами
 MAX_SCENES, MAX_SAY = 14, 300
 
@@ -219,9 +219,10 @@ def _count(value: str, p: float) -> str:
     return value[:m.start()] + (now.replace(".", ",") if "," in m.group() else now) + value[m.end():]
 
 
-def _push(img: Image.Image, z: float) -> Image.Image:
-    """Медленный наезд, чтобы сцена не замирала: z — какую долю кадра срезать с каждого края."""
-    return img.resize((W, H), Image.BILINEAR, box=(W * z, H * z, W * (1 - z), H * (1 - z)))
+def _drift(img: Image.Image, p: float) -> Image.Image:
+    """Фото медленно едет вбок, без приближения, чтобы сцена не замирала. p — доля пути от 0 до 1."""
+    x = W * 0.06 * p
+    return img.resize((W, H), Image.BILINEAR, box=(x, H * 0.03, x + W * 0.94, H * 0.97))
 
 
 def painter(sc: dict, script: dict, dur: float, photo: Path | None):
@@ -263,7 +264,7 @@ def painter(sc: dict, script: dict, dur: float, photo: Path | None):
     y0 = BOTTOM - head_h if kind == "photo" else TOP + max(BOTTOM - TOP - head_h - body, 0) // 2
 
     def draw(t: float) -> Image.Image:
-        frame = _push(back, 0.05 * t / dur) if photo else back.copy()
+        frame = _drift(back, t / dur) if photo else back.copy()
         pen, y = ImageDraw.Draw(frame), y0
         if number:
             s = _count(sc["value"], _ease(t, 0.1, 1.1))
@@ -293,7 +294,7 @@ def painter(sc: dict, script: dict, dur: float, photo: Path | None):
                     shown = f"{value:,}".replace(",", " ").replace(".", ",") + (f" {unit}" if unit else "")
                     _put(frame, _layer(shown, _font(BOLD, 34), white), LEFT + max(full * grow, 12) + 16, y + 52, p)
                 y += 128
-        return frame if photo else _push(frame, 0.02 * t / dur)
+        return frame
 
     return draw
 
@@ -348,7 +349,7 @@ def build(script: dict, workdir: Path, opt: editor.EditOptions, on_step=lambda t
         pics[i] = Path(p)
     empty = [i for i in need if not pics[i]]
     found = editor.parallel(lambda i: photos.search_photos(script["scenes"][i]["query"], 1, workdir / "scenes", i,
-                                                           check=editor.photo_check(script["scenes"][i]["query"])), empty)
+                                                           pick=editor.photo_pick(script["scenes"][i]["query"], script["scenes"][i]["say"])), empty)
     for i, paths in zip(empty, found):
         pics[i] = paths[0] if paths else None  # не нашли — сцена станет текстовой
 

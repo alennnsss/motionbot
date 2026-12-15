@@ -138,7 +138,7 @@ def questions_for(option: str) -> list:
              [(title, key) for key, (title, _) in subs.PRESETS.items()] + [("⚙️ Настрою сам", "manual")],
              PREVIEWS_DIR / "styles.png"),
             *subtitle_details(),
-            ("sub_keywords", "✨ Выделять важные слова цветом и ставить к ним эмодзи? (делает ИИ)",
+            ("sub_keywords", "✨ Выделять важные слова цветом? (делает ИИ)",
              [("✅ Да", True), ("Нет", False)]),
             ("language", "🗣 На каком языке говорят в видео?",
              [("Определить сам", "auto"), ("Русский", "ru"), ("Қазақша", "kk")]),
@@ -219,13 +219,13 @@ LABELS = {
     "term_images": "🧠 Картинки к словам (Python, Алматы…)", "photos": "🖼 Мои фото или поиск",
     "hook": "🪝 Заголовок или начальный слайд", "cta": "🏁 Финальный слайд", "fades": "✨ Плавное начало и конец",
     "cut_silence": "✂️ Убрать паузы", "remove_fillers": "🧹 Убрать «э-э», «ну»", "smart_cut": "🤖 Оставить лучший момент",
-    "autozoom": "🔍 Автозум", "color": "🎨 Цветокоррекция",
+    "color": "🎨 Цветокоррекция",
 }
 GROUPS = {
     "sound": ("🎵 Звук", ["music", "sfx", "audio_clean"]),
     "pics": ("🖼 Картинки", ["ai_plan", "facts", "term_images", "photos"]),
     "slides": ("🎬 Начало и конец", ["hook", "cta", "fades"]),
-    "clean": ("✂️ Чистка и кадр", ["cut_silence", "remove_fillers", "smart_cut", "autozoom", "color"]),
+    "clean": ("✂️ Чистка и кадр", ["cut_silence", "remove_fillers", "smart_cut", "color"]),
 }
 
 
@@ -1078,7 +1078,7 @@ async def on_go(call: CallbackQuery):
     if o.auto != "done":  # «Начать монтаж» после неудачного автомонтажа — уже ручной режим
         o.auto = "run" if call.data == "auto" else ""
     if not (o.auto == "run" or o.ai_plan or o.facts or (o.sfx and o.sfx_track == "ai") or o.cut_silence
-            or o.subtitles or o.music or o.fades or o.color or o.aspect != "orig" or o.max_len or o.photos or o.remove_fillers or o.autozoom or o.hook or o.audio_clean or o.cta or o.term_images):
+            or o.subtitles or o.music or o.fades or o.color or o.aspect != "orig" or o.max_len or o.photos or o.remove_fillers or o.hook or o.audio_clean or o.cta or o.term_images):
         await call.answer("Ничего не выбрано. Отметь хотя бы одну опцию.", show_alert=True)
         return
     try:
@@ -1096,6 +1096,8 @@ ONE_VIDEO = {"auto", "trim_start", "trim_end", "hook_text", "intro_ref", "cta_re
 def repeat_style(s: Session):
     """«Как в прошлом ролике»: те же настройки, кроме текстов и файлов прошлого видео."""
     for k, v in db.last_options(s.user_id).items():
+        if k == "sub_anim" and v not in subs.ANIMATIONS:  # ролик сделан до смены стилей субтитров
+            continue
         if k not in ONE_VIDEO and type(v) is type(getattr(s.options, k, None)):
             setattr(s.options, k, v)
     if s.options.photo_source != "auto" and not s.options.photo_files:
@@ -1404,7 +1406,7 @@ async def search_and_add_photos(message: Message, s: Session, text: str):
     found = 0
     for q in queries:
         paths = await asyncio.to_thread(photos.search_photos, q, per_query, s.workdir / "photos",
-                                        len(s.options.photo_files), editor.photo_check(q))
+                                        len(s.options.photo_files), editor.photo_pick(q))
         s.options.photo_files += [[str(p), q] for p in paths]
         found += len(paths)
     if not found:

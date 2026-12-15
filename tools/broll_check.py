@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory() as tmp:
     editor._cached_words = lambda *a: [[0.2, 0.6, " Дом"], [0.7, 1.4, " в горах."], [2.0, 2.6, " С 1947"], [2.7, 3.5, " года."]]
     editor.ai.available = lambda: True
     editor.ai.edit_plan = lambda sents, frames=None: frames and {"broll": [[0, "full", "house"]], "cards": [[1, "с 1947 года"]]}
-    editor.photo_search.search_photos = lambda q, n, dest, k, check=None: [T / "tall.jpg"]
+    editor.photo_search.search_photos = lambda q, n, dest, k, pick=None: [T / "tall.jpg"]
     wd = T / "plan"
     wd.mkdir()
     out, notes = editor.process(T / "base.mp4", wd, editor.EditOptions(aspect="9:16", subtitles=True, ai_plan=True))
@@ -56,7 +56,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # автомонтаж: ИИ выбирает настройки, музыку и вжухи; выбранное клиентом (1:1) остаётся
     track, sound = editor.music_tracks()[17].name, editor.sfx_tracks()[2].name
     editor.ai.auto_settings = lambda sents, frames, d: frames and {
-        "settings": {"sub_preset": "bold", "ai_plan": False, "aspect": "4:5", "hook_text": "Дом в горах"}, "summary": "Реклама дома"}
+        "settings": {"sub_preset": "impact", "ai_plan": False, "aspect": "4:5", "hook_text": "Дом в горах"}, "summary": "Реклама дома"}
     editor.ai.correct_words = lambda *a: []
     editor.ai.keywords = lambda *a: []
     editor.ai.key_facts = lambda sents: []
@@ -67,7 +67,7 @@ with tempfile.TemporaryDirectory() as tmp:
     o = editor.EditOptions(auto="run", aspect="1:1")
     out, notes = editor.process(T / "base.mp4", wd, o)
     assert (o.auto, o.aspect, o.sub_anim, o.sub_pos, o.ai_plan, o.music_track) == \
-        ("done", "1:1", "karaoke", "center", False, track), o
+        ("done", "1:1", "impact", "bottom", False, track), o
     assert "🤖 Реклама дома" in notes and "🔊 Звуковые эффекты: 2" in notes, notes  # щелчок на заголовок + вжух на 2-й фразе
     print("ok auto", notes)
 

@@ -16,6 +16,8 @@ FONTS = [
     ("Caveat", "MB Caveat", "Caveat.ttf"),
     ("Lobster", "MB Lobster", "Lobster.ttf"),
     ("Pacifico", "MB Pacifico", "Pacifico.ttf"),
+    ("Montserrat Black", "MB Montserrat Black", "MontserratBlack.ttf"),
+    ("Playfair Italic", "MB Playfair Italic", "PlayfairItalic.ttf"),
 ]
 
 # (название, ключ, цвет #RRGGBB)

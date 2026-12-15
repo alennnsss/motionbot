@@ -114,7 +114,7 @@ def beep(sc, workdir):
             f.writeframes((np.cos(t * 1400) * 6000).astype(np.int16).tobytes())
 
 
-def stock(query, n, dest, index, check=None):
+def stock(query, n, dest, index, pick=None):
     """Вторую картинку «не нашли» — сцена должна стать текстовой."""
     if index != 1:
         return []

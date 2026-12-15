@@ -47,9 +47,9 @@ assert plan["broll"] == [[0, "full", "house"], [3, "top", "plan"]], plan  # 17.5
 assert plan["cards"] == [[1, "1947"]], plan
 assert ai.clean_plan("not a dict", sents) == {"broll": [], "cards": []}
 # автомонтаж: мусор от ИИ отбрасывается, слайд без своего текста не ставится
-got = ai.clean_auto({"settings": {"sub_preset": "bold", "aspect": "4:5", "max_len": 45, "cta": True, "music": "да",
+got = ai.clean_auto({"settings": {"sub_preset": "impact", "aspect": "4:5", "max_len": 45, "cta": True, "music": "да",
                                   "color_preset": ["warm"], "bot_token": "x"}}, EditOptions())
-assert got == {**bot.subs.PRESETS["bold"][1], "aspect": "4:5"}, got
+assert got == {**bot.subs.PRESETS["impact"][1], "aspect": "4:5"}, got
 assert ai.clean_auto({"settings": "junk"}, EditOptions()) == {}
 assert ai.clean_auto({"settings": {"cta": True, "cta_text": "Пишите в директ"}}, EditOptions())["cta"] is True
 # вжухи: не на первой фразе, не чаще раза в 4 сек, только существующие фразы и звуки
@@ -103,18 +103,25 @@ with tempfile.TemporaryDirectory() as tmp:
     for name, color in (("road", "gray"), ("window", "blue")):
         subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", f"color=c={color}:s=64x64",
                         "-frames:v", "1", str(T / f"{name}.jpg")], check=True)
+    real_json, asked = photos._get_json, []  # Pixabay: просим минимум 3 (меньше — ошибка 400), берём большую картинку
+    photos._get_json = lambda url: asked.append(url) or {"hits": [{"largeImageURL": "https://p/1.jpg"}]}
+    assert photos._pixabay("дом у моря", 1) == ["https://p/1.jpg"] and "per_page=3" in asked[0], asked
+    photos._get_json = real_json
+    photos.PEXELS_API_KEY = photos.PIXABAY_API_KEY = ""  # ключи из .env не должны уводить проверку в интернет
+    photos._stocksnap = lambda q, n: []
     photos._openverse = lambda q, n: [(T / "missing.jpg").as_uri(), (T / "road.jpg").as_uri()]
     photos._wikimedia = lambda q, n: [(T / "window.jpg").as_uri()]
     seen = []
 
-    def blue_only(path):  # «ИИ»: подходит только синяя картинка
-        seen.append(path.name)
-        return photos.Image.open(path).convert("RGB").getpixel((5, 5))[2] > 150
+    def blue_only(paths):  # «ИИ»: подходит только синяя картинка
+        seen.append(len(paths))
+        return [i for i, p in enumerate(paths) if photos.Image.open(p).convert("RGB").getpixel((5, 5))[2] > 150]
 
-    got = photos.search_photos("panoramic window", 1, T / "out", 7, check=blue_only)
+    got = photos.search_photos("panoramic window", 1, T / "out", 7, pick=blue_only)
     assert len(got) == 1 and photos.Image.open(got[0]).convert("RGB").getpixel((5, 5))[2] > 150, got
-    assert len(seen) == 2, seen  # серую отбросили, синюю взяли из следующего источника
-    assert photos.search_photos("x", 1, T / "out2", 8, check=lambda p: False) == []  # ничего не подошло — без фото
+    assert seen == [1, 1], seen  # серую отбросили, синюю взяли из следующего источника
+    assert [p.name for p in (T / "out").iterdir()] == ["web_7_0.jpg"], "лишние кандидаты не удалены"
+    assert photos.search_photos("x", 1, T / "out2", 8, pick=lambda paths: []) == []  # ничего не подошло — без фото
 
     # сайт ответил 429 «слишком много запросов» — его остальные ссылки не трогаем, сразу следующий источник
     real_urlopen, busy = photos.urllib.request.urlopen, []
@@ -133,6 +140,28 @@ with tempfile.TemporaryDirectory() as tmp:
 import time  # noqa: E402
 
 import editor  # noqa: E402
+# номера от ИИ: мусор, повторы и несуществующие отбрасываются
+assert ai.clean_numbers([2, 2, "1", True, 9, 0], 3) == [2, 0] and ai.clean_numbers("junk", 3) == []
+# фото встаёт на фразу целиком, а не на первое похожее слово, и не накладывается на соседнее
+said = [[1, 1.4, " Стена"], [2, 2.4, " дома."], [6, 6.4, " Подпорная"], [6.5, 7, " стена,"], [7.2, 7.5, " бетон."]]
+assert editor.find_spoken("подпорной стены", said, 0) == 6 and editor.find_spoken("крыша", said, 0) is None
+slots = editor.overlay_slots(["подпорная стена", "бетон", "стена дома"], 20, 0, said, 3)
+assert slots[2] == (1, 4) and slots[0] == (6, 9) and slots[1][0] >= slots[0][1], slots
+# субтитры: каждое слово внутри кадра при любом стиле и размере, первое слово строки видно сразу
+import re  # noqa: E402
+
+for name, (_, preset) in bot.subs.PRESETS.items():
+    for sub_size in ("M", "XL"):
+        o = EditOptions(**{**preset, "sub_size": sub_size})
+        lines = bot.subs.build_lines([[0, .5, "Қазақстанның"], [.5, 1, "электрификация"], [1, 2, "и"], [2, 3, "дом"]], o, 0, 9)
+        with tempfile.TemporaryDirectory() as tmp:
+            bot.subs.write_ass(Path(tmp, "s.ass"), lines, o, 720, 1280, {(0, 0): "joy"})
+            events = [l for l in Path(tmp, "s.ass").read_text(encoding="utf-8").splitlines() if l.startswith("Dialogue")]
+        assert len(events) == 4, (name, events)
+        for line in events:
+            x, y = map(int, re.search(r"\\(?:pos|move)\((\d+),(\d+)", line).groups())
+            assert 0 < x < 720 and 0 < y < 1280, (name, line)
+        assert "\\1a&H80&" not in events[0], (name, events[0])
 # поиск фото идёт параллельно, но порядок результатов — как у запросов
 assert editor.parallel(lambda x: (time.sleep(0.1 * (3 - x)), x)[1], range(3)) == [0, 1, 2]
 print("ok: импорт, меню, правки, проверка ответов ИИ, образцы плана, поиск фото с проверкой")

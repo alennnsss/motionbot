@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import ai
+import bgswap
 import photos as photo_search
 import slides
 import styles
@@ -68,10 +69,10 @@ class EditOptions:
     sub_size: str = "M"
     sub_pos: str = "bottom"
     sub_style: str = "outline"  # outline / caps
-    sub_words: int = 3
-    sub_anim: str = "karaoke"  # pop / karaoke / typewriter / fade / none
+    sub_words: int = 4
+    sub_anim: str = "focus"  # subs.ANIMATIONS
     sub_hl_color: str = "#6E8BFF"  # цвет подсветки текущего и ключевых слов
-    sub_keywords: bool = False  # ИИ выделяет ключевые слова цветом и ставит эмодзи
+    sub_keywords: bool = False  # ИИ выделяет ключевые слова цветом
     sub_emotions: bool = True  # ИИ находит эмоциональные слова, они анимируются по эмоции (subs.EMOTIONS)
     replacements: list = field(default_factory=list)  # [(было, стало)] — исправления слов в субтитрах
     # музыка
@@ -97,7 +98,6 @@ class EditOptions:
     term_images: bool = False  # сам показывать картинку, когда звучит «C++», «Python», «Алматы»...
     # фишки
     remove_fillers: bool = False  # вырезать «э-э», «ну», «короче»
-    autozoom: bool = False  # лёгкий наезд камеры на каждой второй фразе
     hook: bool = False  # заголовок на первые 2.5 сек
     hook_text: str = ""  # пусто = придумает ИИ или возьмём первую фразу
     intro_ref: str = ""  # картинка-пример: вместо плашки с заголовком — слайд на весь экран в таком же стиле
@@ -341,20 +341,39 @@ def frame_sizes(path: Path, aspect: str) -> tuple[int, int, tuple[int, int]]:
     return W, H, fit
 
 
+def find_spoken(phrase: str, words: list, start: float) -> float | None:
+    """Когда от начала куска звучит фраза («подпорная стена»). Целиком не нашлась — ищем первое слово.
+    Сравниваем по первым 5 буквам: клиент пишет «дом», а в речи «домом»."""
+    norm = lambda s: s.lower().strip(" .,!?:;…«»\"()—-")
+    said = [(w[0], norm(w[2])) for w in words if w[0] >= start - 0.05]
+    want = [norm(x)[:5] for x in phrase.split() if norm(x)]
+    for n in dict.fromkeys((len(want), 1)) if want else ():
+        for i in range(len(said) - n + 1):
+            if all(said[i + j][1].startswith(want[j]) for j in range(n)):
+                return max(said[i][0] - start, 0)
+    return None
+
+
 def overlay_slots(keywords: list[str], length: float, start: float, words: list | None, show: float = 2.5):
-    """Когда показывать каждое фото поверх видео: в момент, когда звучит ключевое слово, иначе равномерно."""
+    """Когда показывать каждое фото поверх видео: в момент, когда звучит ключевое слово, иначе равномерно.
+    Слоты не накладываются: следующее фото убирает прошлое, если то уже повисело, или ждёт его конца."""
     n = len(keywords)
     show = min(show, length / max(n, 1) * 0.8)
-    slots = []
+    begins = []
     for i, kw in enumerate(keywords):
-        a = (i + 0.5) * length / n - show / 2
-        if kw and words:
-            stem = kw.lower().split()[0][:5]
-            hit = next((w[0] - start for w in words if w[2].strip().lower().startswith(stem) and w[0] >= start), None)
-            if hit is not None:
-                a = hit
-        a = max(0.0, min(a, length - show))
-        slots.append((a, a + show))
+        hit = find_spoken(kw, words, start) if kw and words else None
+        a = (i + 0.5) * length / n - show / 2 if hit is None else hit
+        begins.append(max(0.0, min(a, length - show)))
+    slots, last = [(0.0, 0.0)] * n, None
+    for i in sorted(range(n), key=lambda i: begins[i]):
+        a = begins[i]
+        if last is not None and a < slots[last][1] + 0.2:
+            if a - slots[last][0] >= 1.4:
+                slots[last] = (slots[last][0], a - 0.2)
+            else:
+                a = slots[last][1] + 0.2
+        slots[i] = (a, min(a + show, length))
+        last = i
     return slots
 
 
@@ -432,9 +451,15 @@ def auto_photos(base: Path, workdir: Path, opt: EditOptions, on_step, notes: lis
         ideas = ai.photo_ideas(words)
     except Exception as e:
         log.warning("ИИ не смог подобрать фото: %s", e)
+        notes.append("🤖 ИИ не ответил, поэтому фото по смыслу не подобрал. Пришли фото сам или попробуй позже.")
         return
+    sents = ai.sentences(words)
+
+    def said(word: str) -> str:  # фраза, в которой звучит слово: по ней ИИ сверяет смысл фото
+        t = find_spoken(word, words, 0)
+        return next((s["text"] for s in sents if t is not None and s["start"] - 0.1 <= t <= s["end"]), word)
     found = parallel(lambda i: photo_search.search_photos(ideas[i][0], 1, workdir / "photos", 100 + i,
-                                                          check=photo_check(ideas[i][0])), range(len(ideas)))
+                                                          pick=photo_pick(ideas[i][0], said(ideas[i][1]))), range(len(ideas)))
     for (query, word), paths in zip(ideas, found):
         for path in paths:
             opt.photo_files.append([str(path), word])
@@ -476,7 +501,7 @@ def term_overlays(words: list, workdir: Path, opt: EditOptions, W: int, H: int, 
             continue  # не накладываем на другую картинку
         on_step(f"🧠 Ищу картинку: {label}")
         try:
-            path = photo_search.term_image(query, TERMS_CACHE)
+            path = photo_search.term_image(query, TERMS_CACHE, photo_pick(query, label, logo=True))
         except Exception as e:
             log.warning("Картинка для «%s» не найдена: %s", query, e)
             path = None
@@ -568,33 +593,21 @@ def ai_cached(workdir: Path, name: str, payload: str, fn, default):
     return result
 
 
-ZOOMS = [0, 0.12, 0.05, 0.16]  # крупность по фразам: общий, крупнее, чуть крупнее, совсем крупно
-
-
-def zoom_expr(lines: list[list], length: float, punches: list[float] = ()) -> str | None:
-    """Смена крупности на каждой фразе (как монтажёры режут «говорящую голову», чтобы картинка жила)
-    и толчок на ударных фразах: резко +6%, за 0.4 с плавно назад."""
-    parts = [f"{ZOOMS[i % 4]}*between(t,{ln[0][0]:.2f},{ln[-1][1]:.2f})"
-             for i, ln in enumerate(lines) if ZOOMS[i % 4]][:90]
-    parts += [f"0.06*between(t,{p:.2f},{p + 0.4:.2f})*pow(1-(t-{p:.2f})/0.4,2)" for p in punches][:20]
-    return f"(1+{'+'.join(parts)})" if parts else None
-
-
 def parallel(fn, items) -> list:
     """Поиск фото — это ожидание сети и ИИ, а не работа процессора: запросы идут одновременно, порядок сохраняется."""
     with ThreadPoolExecutor(4) as pool:
         return list(pool.map(fn, items))
 
 
-def photo_check(query: str):
-    """Проверка фото моделью, которая видит. Ошибка проверки — не повод терять фото: берём без проверки."""
-    def check(path: Path):
+def photo_pick(query: str, said: str = "", logo: bool = False):
+    """Выбор лучшего из найденных фото моделью, которая видит. Ошибка — не повод терять фото: берём как нашлось."""
+    def pick(paths: list[Path]):
         try:
-            return ai.image_matches(path, query)
+            return ai.pick_images(paths, query, said, logo)
         except Exception as e:
-            log.warning("ИИ не проверил фото: %s", e)
+            log.warning("ИИ не сравнил фото: %s", e)
             return None
-    return check
+    return pick
 
 
 def plan_frames(base: Path, sents: list[dict], workdir: Path, n: int = 8) -> list[tuple[int, str]]:
@@ -613,10 +626,10 @@ def plan_frames(base: Path, sents: list[dict], workdir: Path, n: int = 8) -> lis
 
 
 # Хороший монтаж «говорящей головы»: основа для «ИИ смонтирует всё сам», ИИ меняет её под конкретный ролик
-AUTO_BASE = dict(cut_silence=True, remove_fillers=True, subtitles=True, sub_keywords=True, autozoom=True,
+AUTO_BASE = dict(cut_silence=True, remove_fillers=True, subtitles=True, sub_keywords=True,
                  audio_clean=True, hook=True, ai_plan=True, facts=True, aspect="9:16", music=True, music_track="ai",
                  sfx=True, sfx_track="ai")
-NEED_SPEECH = ["cut_silence", "remove_fillers", "subtitles", "sub_keywords", "autozoom", "ai_plan", "facts", "term_images", "max_len"]
+NEED_SPEECH = ["cut_silence", "remove_fillers", "subtitles", "sub_keywords", "ai_plan", "facts", "term_images", "max_len"]
 
 
 def phrases(words: list | None, start: float, end: float) -> list[dict]:
@@ -736,15 +749,16 @@ def ai_plan(workdir: Path, opt: EditOptions, words, start: float, end: float, us
     plan = ai_cached(workdir, "plan", json.dumps(sents, ensure_ascii=False),
                      lambda: ai.edit_plan(sents, frames), {})
     by_id, length = {s["i"]: s for s in sents}, end - start
-    def find(query: str) -> list[Path]:
+
+    def find(query: str, said: str) -> list[Path]:
         key = int(hashlib.md5(query.encode()).hexdigest()[:7], 16)  # одно и то же фото при правках, без повторной загрузки
         cached = workdir / "plan" / f"web_{key}_0.jpg"
         return [cached] if cached.exists() else photo_search.search_photos(query, 1, workdir / "plan", key,
-                                                                           check=photo_check(query))
+                                                                           pick=photo_pick(query, said))
 
     media = []
     broll = plan.get("broll", [])
-    for (i, layout, query), found in zip(broll, parallel(lambda b: find(b[2]), broll)):
+    for (i, layout, query), found in zip(broll, parallel(lambda b: find(b[2], by_id[b[0]]["text"]), broll)):
         s = by_id[i]
         if found:
             a = max(s["start"] - start, 0)
@@ -780,19 +794,13 @@ def strip_emoji(text: str) -> str:
     return re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200d]", "", text).strip()
 
 
-def slow_zoom(W: int, H: int, dur: float) -> str:
-    """Медленный наезд 100% → 104%, чтобы слайд не выглядел стоп-кадром."""
-    z = f"(1+0.04*t/{dur})"
-    return f"scale=w='trunc({W}*{z}/2)*2':h='trunc({H}*{z}/2)*2':eval=frame,crop={W}:{H},setsar=1"
-
-
 def render_cta(workdir: Path, opt: EditOptions, W: int, H: int, fps: str, text: str, slide: Path | None = None) -> Path:
     """Завершающий слайд на 3 секунды. slide — уже нарисованная картинка по примеру клиента."""
     if slide:
         out = workdir / "cta.mp4"
         run([FFMPEG, "-y", "-loop", "1", "-framerate", fps, "-t", "3", "-i", slide.name,
              "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "3",
-             "-vf", f"{slow_zoom(W, H, 3)},fade=t=in:st=0:d=0.25,format=yuv420p", "-map", "0:v", "-map", "1:a",
+             "-vf", f"scale={W}:{H},setsar=1,fade=t=in:st=0:d=0.25,format=yuv420p", "-map", "0:v", "-map", "1:a",
              "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-c:a", "aac", "-b:a", "128k", out.name], cwd=workdir)
         return out
     k = H / 288
@@ -882,7 +890,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     W, H, fit = frame_sizes(base, opt.aspect)
 
     # --- субтитры, хук, ключевые слова (один файл .ass) ---
-    lines, keywords, emoji_events = [], {}, []
+    lines, keywords = [], {}
     use_ai = ai.available()
     if words and use_ai and opt.subtitles:
         for fix in ai_fixes(words, workdir, opt, on_step):
@@ -902,26 +910,23 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     if lines and (opt.sub_keywords or opt.sub_emotions):
         if not use_ai:
             if opt.sub_keywords:
-                notes.append("🤖 Ключевые слова и эмодзи делает ИИ, он не подключён")
+                notes.append("🤖 Ключевые слова выделяет ИИ, он не подключён")
         else:
             on_step("🤖 Выделяю ключевые и эмоциональные слова...")
             texts = [" ".join(w[2] for w in ln) for ln in lines]
-            # kw2: в ответе появилась эмоция, старый кэш "kw" без неё не годится
-            items = ai_cached(workdir, "kw2", json.dumps(texts, ensure_ascii=False), lambda: ai.keywords(texts), [])
-            emoji_files = dict(l.split() for l in (BASE_DIR / "emoji" / "list.txt").read_text(encoding="utf-8").splitlines() if l.strip())
+            # kw3: в ответе больше нет эмодзи, старый кэш не годится
+            items = ai_cached(workdir, "kw3", json.dumps(texts, ensure_ascii=False), lambda: ai.keywords(texts), [])
             n_emo = 0
-            for li, word, emoji, emotion in items:
+            for li, word, emotion in items:
                 if not (opt.sub_emotions and emotion) and not opt.sub_keywords:
                     continue  # ключевые слова выключены — берём только эмоции
                 for wi, w in enumerate(lines[li]):
                     if word.lower().strip(".,!?") in w[2].lower():
                         keywords[(li, wi)] = emotion if opt.sub_emotions and emotion else True
                         n_emo += keywords[(li, wi)] is not True
-                        if opt.sub_keywords and emoji in emoji_files:
-                            emoji_events.append((BASE_DIR / "emoji" / f"{emoji_files[emoji]}.png", w[0], lines[li][-1][1]))
                         break
             if opt.sub_keywords:
-                notes.append(f"✨ Ключевые слова: {len(keywords) - n_emo}, эмодзи: {len(emoji_events)}")
+                notes.append(f"✨ Ключевые слова: {len(keywords) - n_emo}")
             if n_emo:
                 notes.append(f"🎭 Эмоциональных слов с анимацией: {n_emo}")
     hook_text = ""
@@ -962,8 +967,17 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     photo_keys = [k for p, k in opt.photo_files if Path(p).exists()] if opt.photos else []
     if opt.photos and not photos:
         notes.append("Фото не добавлены: нет ни одной картинки.")
-    if photos and words is None and audio and any(photo_keys):
+    if photos and words is None and audio and (any(photo_keys) or use_ai):
         words = _cached_words(base, workdir, opt, on_step)  # чтобы фото появлялись, когда о них говорят
+    silent = [i for i, k in enumerate(photo_keys) if not k and photos[i].suffix.lower() not in VIDEO_EXT]
+    if silent and words and use_ai:  # фото без подписи: ИИ смотрит, что на них, и находит место в речи
+        on_step("🤖 ИИ ищет место для каждого фото...")
+        sents = phrases(words, start, end)
+        files = [photos[i] for i in silent]
+        found = ai_cached(workdir, "place", json.dumps([[str(p) for p in files], sents], ensure_ascii=False),
+                          lambda: ai.place_photos(files, sents), [""] * len(files))
+        for i, word in zip(silent, found):
+            photo_keys[i] = word
     # раскладка каждого фото: overlay — как выбрано в photo_style, background — за человеком, mix — по очереди
     if opt.photo_mode == "background":
         layouts = ["behind"] * len(photos)
@@ -971,6 +985,8 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         layouts = [MIX_LAYOUTS[i % len(MIX_LAYOUTS)] for i in range(len(photos))]
     else:
         layouts = [opt.photo_style] * len(photos)
+    if fit[1] < H * 0.9:  # видео занимает только полосу кадра: человек за фото был бы обрезан по её краю
+        layouts = ["card" if x == "behind" else x for x in layouts]
     if photos:
         names = {"behind": "за человеком", "full": "на весь экран", "top": "сверху", "card": "карточкой"}
         notes.append(f"🖼 Фото: {len(photos)} шт. ({', '.join(dict.fromkeys(names.get(x, x) for x in layouts))})")
@@ -1010,7 +1026,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         if p.suffix.lower() in VIDEO_EXT:  # видео клиента — перебивкой в той же раскладке, что и фото
             media.append((p, layout, a, b))
         else:
-            overlays.append((card_for(p, workdir, W, H, "full" if layout == "behind" else layout, ""), a, b, layout))
+            overlays.append((card_for(p, workdir, W, H, layout, ""), a, b, layout))
     if opt.term_images:
         overlays = term_overlays(words or [], workdir, opt, W, H, start, length, overlays, on_step, notes, use_ai, cards)
     busy = [(a, b) for _, a, b, _ in overlays] + [(m[2], m[3]) for m in media]
@@ -1040,22 +1056,14 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     mask_idx = None
     if matte:
         key = hashlib.md5(json.dumps([str(base), fit, start, length, matte]).encode()).hexdigest()[:8]
-        mask = workdir / f"mask_{key}.mp4"
+        mask = workdir / f"mask_{key}.mkv"
         if not mask.exists():
-            try:
-                import bgswap
-                import mediapipe  # noqa: F401
-            except ImportError:
-                mask = None
-                if "behind" in layouts:
-                    raise RuntimeError("Для фото за человеком нужна библиотека mediapipe: pip install mediapipe")
-                notes.append("🧍 Карточки могут закрывать лицо: нет библиотеки mediapipe")
-            else:
-                on_step("🧍 Вырезаю человека из кадра...")
-                bgswap.person_mask(base, mask, fit, start, length, on_step, matte)
-        if mask:
-            inputs += ["-i", str(mask.resolve())]  # уже вырезан нужный кусок
-            mask_idx, n_inputs = n_inputs, n_inputs + 1
+            on_step("🧍 Вырезаю человека из кадра...")
+            part = mask.with_suffix(".part.mkv")  # недописанная маска не должна сойти за готовую при повторе
+            bgswap.person_mask(base, part, fit, start, length, matte, on_step)
+            part.rename(mask)
+        inputs += ["-i", str(mask.resolve())]  # уже вырезан нужный кусок
+        mask_idx, n_inputs = n_inputs, n_inputs + 1
 
     # картинка приходит в ffmpeg только на время своего показа (быстрее, чем крутить её весь ролик)
     overlay_inputs = [(add_image(card, b - a + 0.1), a, b, lay) for card, a, b, lay in overlays]
@@ -1068,7 +1076,6 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
 
     fact_inputs = [add_frames(path) if "%" in path.name else add_image(path, b - a + 0.1) for a, b, path in facts]
     intro_input = add_image(intro, INTRO_SEC + 0.1) if intro else None
-    emoji_inputs = [add_image(e[0]) for e in emoji_events]
     music_idx = None
     if music:
         inputs += ["-stream_loop", "-1", "-i", str(music.resolve())]
@@ -1096,56 +1103,45 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     # --- видео ---
     if opt.aspect in SIZES:
         # видео по центру, сверху и снизу — размытая копия (вместо чёрных полос)
-        vf = (f"[{vid}:v]split[a][b];"
+        vf = (f"[{vid}:v]fps={bgswap.FPS},split[a][b];"
               f"[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=20:5[bg];"
               f"[b]scale={fit[0]}:{fit[1]}[fg];"
               f"[bg][fg]overlay=(W-w)/2:(H-h)/2")
     else:
-        vf = f"[{vid}:v]scale={W}:{H}"
+        vf = f"[{vid}:v]fps={bgswap.FPS},scale={W}:{H}"
     if opt.color:
         vf += "," + COLOR_PRESETS.get(opt.color_preset, COLOR_PRESETS["bright"])
-    zoom = ""
-    if opt.autozoom:
-        z = zoom_expr(lines or (subs.build_lines(words, opt, start, end) if words else []), length, accents)
-        if z:
-            zoom = (f",scale=w='trunc({W}*{z}/2)*2':h='trunc({H}*{z}/2)*2':eval=frame,"
-                    f"crop={W}:{H}:(iw-{W})/2:(ih-{H})/2")
-            vf += zoom
-            notes.append("🔍 Автозум на фразах")
     last = None
-    if overlay_inputs or media_inputs or emoji_inputs or fact_inputs or mask_idx is not None:
+    if overlay_inputs or media_inputs or fact_inputs or mask_idx is not None:
         vf += "[base]"
         last = "base"
-    if mask_idx is not None:  # копия кадра, где видно только человека (маска проходит тот же зум, что и кадр)
+    if mask_idx is not None:  # копия кадра, где видно только человека
         vf += (f";[base]split[base1][pc];[{mask_idx}:v]format=gray,scale={fit[0]}:{fit[1]},"
-               f"pad={W}:{H}:{(W - fit[0]) // 2}:{(H - fit[1]) // 2}:black{zoom}[mk];[pc][mk]alphamerge[person]")
+               f"pad={W}:{H}:{(W - fit[0]) // 2}:{(H - fit[1]) // 2}:black[mk];[pc][mk]alphamerge[person]")
         last = "base1"
     top_h = int(H * 0.46) // 2 * 2  # высота перебивки сверху, как у карточки «top» (photos.make_card)
 
     def speaker_down(last: str, tag: str, on: str) -> tuple[str, str]:
         """Пока перебивка сверху, человек съезжает вниз: показываем полосу кадра с 12% высоты, где обычно голова.
-        shortcut: полоса фиксированная; если лицо у самого края кадра — искать лицо (mediapipe уже есть)."""
+        shortcut: полоса фиксированная; если лицо у самого края кадра — искать голову по маске (bgswap)."""
         return (f";[{last}]split[sa{tag}][sb{tag}];[sb{tag}]crop={W}:{H - top_h}:0:{int(H * 0.12)}[sc{tag}];"
                 f"[sa{tag}][sc{tag}]overlay=0:{top_h}:{on}[sd{tag}]"), f"sd{tag}"
 
     for j, (idx, a, b, layout) in enumerate(overlay_inputs):
         T, on = f"(t-{a:.2f})", f"enable='between(t,{a:.2f},{b:.2f})'"
-        # затухания — до масштабирования: fade не терпит кадр, который меняет размер на ходу
-        fade_in = "" if layout == "full" else f"fade=t=in:st={a:.2f}:d={0.12 if layout == 'card' else 0.2}:alpha=1,"
-        fades = f"{blur_edges(a, b, out=layout != 'full')},{fade_in}fade=t=out:st={max(b - 0.15, a):.2f}:d=0.15:alpha=1"
-        if layout in ("full", "behind"):
-            # наезд: резко из 115% в 100%, потом медленно до 106% (как «эффект Кена Бёрнса»)
-            z = f"if(lt({T},0.35),1.15-0.15*{T}/0.35,1+0.06*({T}-0.35)/{max(b - a - 0.35, 0.1):.2f})"
-            fx = f",scale=w='trunc({W}*{z}/2)*2':h='trunc({H}*{z}/2)*2':eval=frame,crop={W}:{H}"
-            pos = "0:0"
-        elif layout == "top":  # верхняя половина: выезжает сверху, человек съезжает вниз
-            fx, pos = "", f"0:'-h*max(0,1-{T}/0.3)'"
+        rise = f"pow(1-min({T}/0.35,1),3)"  # 1 → 0: быстро, потом мягко тормозит
+        soft = {"behind": 0.4, "full": 0.1}.get(layout, 0.25)  # на весь экран — почти встык: полупрозрачный человек выглядит призраком
+        # фото за человеком просто проступает: резкое появление выдаёт, что фон подменили
+        fades = ("" if layout == "behind" else blur_edges(a, b, out=layout != "full") + ",") + \
+            f"fade=t=in:st={a:.2f}:d={soft}:alpha=1,fade=t=out:st={max(b - soft, a):.2f}:d={soft}:alpha=1"
+        pos = "0:0"
+        if layout == "top":  # верхняя половина: выезжает сверху, человек съезжает вниз
+            pos = f"0:'-h*{rise}'"
             down, last = speaker_down(last, f"c{j}", on)
             vf += down
-        else:  # карточка: выпрыгивает (60% → 110% → 100%)
-            s = f"if(lt({T},0.12),0.6+0.5*{T}/0.12,if(lt({T},0.24),1.1-0.1*({T}-0.12)/0.12,1))"
-            fx, pos = f",scale=w='trunc(iw*{s}/2)*2':h=-2:eval=frame", "(W-w)/2:H*0.06"
-        vf += (f";[{idx}:v]setpts=PTS-STARTPTS+{a:.2f}/TB,format=rgba,{fades}{fx}[p{j}];"
+        elif layout == "card":  # карточка поднимается на место
+            pos = f"(W-w)/2:'H*0.06+H*0.03*{rise}'"
+        vf += (f";[{idx}:v]setpts=PTS-STARTPTS+{a:.2f}/TB,format=rgba,{fades}[p{j}];"
                f"[{last}][p{j}]overlay={pos}:{on}[o{j}]")
         last = f"o{j}"
     for j, (idx, (p, layout, a, b)) in enumerate(zip(media_inputs, media)):
@@ -1154,7 +1150,9 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         src = f"[{idx}:v]setpts=PTS-STARTPTS+{a:.2f}/TB," if p.suffix.lower() in VIDEO_EXT else f"[{idx}:v]"
         on = f"enable='between(t,{a:.2f},{b:.2f})'"
         if layout in ("full", "behind"):
-            blur = f",{blur_edges(a, b, out=False)}" if layout == "full" else ""  # на весь экран — входит из размытия
+            # на весь экран — входит из размытия, за человеком — проступает
+            blur = (f",{blur_edges(a, b, out=False)}" if layout == "full" else
+                    f",format=rgba,fade=t=in:st={a:.2f}:d=0.4:alpha=1,fade=t=out:st={max(b - 0.4, a):.2f}:d=0.4:alpha=1")
             vf += f";{src}{broll_fit(p, W, H, tag)}{blur}[p{tag}];[{last}][p{tag}]overlay=0:0:{on}[o{tag}]"
         elif layout == "top":
             down, last = speaker_down(last, tag, on)
@@ -1178,21 +1176,13 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
                f"fade=t=out:st={max(b - 0.15, a):.2f}:d=0.15:alpha=1,scale=w='trunc(iw*{s}/2)*2':h=-2:eval=frame[f{j}];"
                f"[{last}][f{j}]overlay=(W-w)/2:H*0.07:enable='between(t,{a:.2f},{b:.2f})'[of{j}]")
         last = f"of{j}"
-    if emoji_inputs:
-        esize = int(H * 0.075)
-        ex, ey = subs.emoji_position(opt, W, H, esize)
-        for j, (idx, (_, a, b)) in enumerate(zip(emoji_inputs, emoji_events)):
-            vf += (f";[{idx}:v]scale={esize}:{esize},format=rgba,fade=t=in:st={a:.2f}:d=0.15:alpha=1[e{j}];"
-                   f"[{last}][e{j}]overlay={ex}:'{ey}-max(0,1-(t-{a:.2f})/0.2)*25':"
-                   f"enable='between(t,{a:.2f},{b:.2f})'[q{j}]")
-            last = f"q{j}"
     if last:
         vf += f";[{last}]null"
     if use_ass:
         fonts_dir = os.path.relpath(FONTS_DIR, workdir).replace("\\", "/")  # относительный путь: без проблем с C: на Windows
         vf += f",subtitles=subs.ass:fontsdir={fonts_dir}"
     if intro_input is not None:  # после субтитров: слайд закрывает весь кадр
-        vf += (f"[under];[{intro_input}:v]{slow_zoom(W, H, INTRO_SEC)},format=rgba,"
+        vf += (f"[under];[{intro_input}:v]scale={W}:{H},setsar=1,format=rgba,"
                f"fade=t=out:st={INTRO_SEC - 0.25:.2f}:d=0.25:alpha=1[intro];"
                f"[under][intro]overlay=0:0:enable='lt(t,{INTRO_SEC})'")
     if opt.fades:

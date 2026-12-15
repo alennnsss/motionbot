@@ -44,6 +44,7 @@ FFPROBE = os.getenv("FFPROBE") or (f"{_full}/ffprobe" if _full else "ffprobe")
 
 # Бесплатный ключ Pexels для поиска фото (pexels.com/api). Без ключа ищем в Openverse и Wikimedia.
 PEXELS_API_KEY = os.getenv("PEXELS_API_KEY", "").strip()
+PIXABAY_API_KEY = os.getenv("PIXABAY_API_KEY", "").strip()
 
 # Бесплатная локальная ИИ-модель (Ollama). Если Ollama не запущена, бот работает без неё.
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434").rstrip("/")

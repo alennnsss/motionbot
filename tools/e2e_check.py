@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as tmp:
         editor.run([FFMPEG, "-y", "-f", "lavfi", "-i", f"color=c={c}:s=1080x1350", "-frames:v", "1", str(photos[-1])])
     o = editor.EditOptions(photos=True, photo_mode="mix", photo_files=[[str(p), ""] for p in photos],
                            ai_plan=False, term_images=False, language="ru",  # как в задачах на сервере:
-                           cut_silence=True, subtitles=True, sub_anim="karaoke", sub_keywords=True,
+                           cut_silence=True, subtitles=True, sub_anim="focus", sub_keywords=True,
                            sub_emotions=True, music=True, sfx=True, audio_clean=True, cta=True)
     steps = []
     t0 = time.time()
@@ -30,7 +30,7 @@ with tempfile.TemporaryDirectory() as tmp:
     took = time.time() - t0
     dur, src_dur = editor.get_duration(out), editor.get_duration(src)
     assert dur > 0.5 * src_dur, (dur, src_dur)
-    assert list(T.glob("mask_*.mp4")), "маска человека не построилась"
+    assert list(T.glob("mask_*.mkv")), "маска человека не построилась"
     assert (T / "subs.ass").exists(), "нет субтитров"
     vol = editor.run([FFMPEG, "-i", str(out), "-af", "volumedetect", "-vn", "-f", "null", "-"]).stderr
     mean = float(vol.split("mean_volume:")[1].split("dB")[0])
