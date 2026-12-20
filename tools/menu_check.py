@@ -258,7 +258,18 @@ async def main():
                                                             telegram_payment_charge_id="c1", provider_payment_charge_id="p1"))
     note = [m for n, m in out if n == "SendMessage" and m.chat_id == 900]
     assert note and "⭐ Оплата 90 ⭐" in note[0].text and "/user 3" in note[0].text, out
-    print("ok: меню, баланс, мои ролики, рефералы, поддержка, склейка, админ: /stats, /user, /broadcast, оплаты")
+    # ролики клиентов: /last и кнопки в карточке присылают видео админу, не админу — ничего
+    vid = db.add_video(1, 5, "{}", False)
+    db.finish_video(vid, file_id="CLIENT_VIDEO")
+    [(_, m)] = await say(900, "/last")
+    assert m.reply_markup.inline_keyboard[0][0].callback_data == f"adm:vid:{vid}", m.reply_markup
+    out = await press(900, f"adm:vid:{vid}")
+    assert [(m.chat_id, m.video) for n, m in out if n == "SendVideo"] == [(900, "CLIENT_VIDEO")], out
+    assert f"/user 1" in out[0][1].caption
+    [(_, card)] = await say(900, "/user 1")
+    assert f"adm:vid:{vid}" in [k.callback_data for row in card.reply_markup.inline_keyboard for k in row]
+    assert not [x for x in await press(1, f"adm:vid:{vid}") if x[0] == "SendVideo"]
+    print("ok: меню, баланс, мои ролики, рефералы, поддержка, склейка, админ: /stats, /user, /broadcast, /last, оплаты")
 
 
 asyncio.run(main())

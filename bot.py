@@ -594,9 +594,12 @@ def user_card(u) -> tuple[str, InlineKeyboardMarkup]:
         lines.append(f"🎞 {(v['created'] or '')[:16].replace('T', ' ')} · {v['status']}"
                      + (f" · {v['error'][:80]}" if v["error"] else ""))
     lines.append("\nОтветь на это сообщение реплаем — текст уйдёт клиенту.")
+    ready = db.my_videos(uid)[:3]
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [b(text="➕ Pro 30 дней", callback_data=f"adm:pro:{uid}"), b(text="➕ 5 видео", callback_data=f"adm:cred:{uid}")],
         [b(text="✅ Разблокировать" if u["blocked"] else "🚫 Заблокировать", callback_data=f"adm:block:{uid}")],
+        *([[b(text=f"🎞 {v['created'][8:10]}.{v['created'][5:7]} {v['created'][11:16]}", callback_data=f"adm:vid:{v['id']}")
+            for v in ready]] if ready else []),
     ])
     return "\n".join(lines)[:4000], keyboard
 
@@ -636,6 +639,10 @@ async def on_admin_action(call: CallbackQuery):
             await bot.send_message(call.from_user.id, f"✅ Рассылка готова: дошло {sent}, не дошло {failed} (заблокировали бота)")
         asyncio.create_task(run())  # тысяча получателей — почти минута: бот в это время отвечает остальным
         return
+    if action == "vid":
+        await call.answer()
+        await send_user_video(call.from_user.id, int(arg))
+        return
     uid = int(arg)
     done = {"pro": "Выдан Pro на 30 дней", "cred": "Добавлено 5 видео"}.get(action, "")
     if action == "pro":
@@ -653,6 +660,37 @@ async def on_admin_action(call: CallbackQuery):
         except TelegramBadRequest:
             pass  # карточка не изменилась
     await call.answer(f"✅ {done}" if done else "")
+
+
+async def send_user_video(admin_id: int, video_id: int):
+    """Готовый ролик клиента — админу. Файла на сервере нет: Telegram хранит его по file_id."""
+    rows = db.query("SELECT v.*, u.first_name, u.username FROM videos v LEFT JOIN users u USING(user_id) "
+                    "WHERE v.id = ? AND v.file_id IS NOT NULL", (video_id,))
+    if not rows:
+        await bot.send_message(admin_id, "Этого ролика нет: он не готов или сделан до 08.12, когда ролики ещё не сохранялись")
+        return
+    v = rows[0]
+    caption = (f"🎞 #{v['id']} · {v['created'][:16].replace('T', ' ')}" + (" · правка" if v["is_edit"] else "")
+               + f"\n👤 {v['first_name'] or '—'}" + (f" @{v['username']}" if v["username"] else "") + f" · /user {v['user_id']}")
+    try:
+        await bot.send_video(admin_id, v["file_id"], caption=caption, supports_streaming=True)
+    except TelegramBadRequest:  # ролик без звука Telegram хранит как анимацию
+        await bot.send_animation(admin_id, v["file_id"], caption=caption)
+
+
+@dp.message(Command("last"), IS_ADMIN)
+async def cmd_last(message: Message, command: CommandObject):
+    n = min(int(command.args), 30) if (command.args or "").strip().isdigit() else 10
+    rows = db.query("SELECT v.id, v.created, v.is_edit, v.user_id, u.first_name, u.username FROM videos v "
+                    "LEFT JOIN users u USING(user_id) WHERE v.file_id IS NOT NULL ORDER BY v.id DESC LIMIT ?", (n,))
+    if not rows:
+        await message.answer("🎞 Готовых роликов пока нет")
+        return
+    kb = [[b(text=f"🎞 {r['created'][8:10]}.{r['created'][5:7]} {r['created'][11:16]} · "
+                  f"{r['first_name'] or r['user_id']}" + (" · правка" if r["is_edit"] else ""),
+             callback_data=f"adm:vid:{r['id']}")] for r in rows]
+    await message.answer(f"🎞 Последние готовые ролики ({len(rows)}), новые сверху. Нажми — пришлю ролик:",
+                         reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
 
 
 @dp.message(Command("broadcast"), IS_ADMIN)
@@ -1768,7 +1806,8 @@ async def main():
         ("start", "Что умеет бот"), ("create", "Видео с нуля"), ("me", "Баланс"), ("plans", "Тарифы"), ("videos", "Мои ролики"),
         ("ref", "Реферальная программа"), ("words", "Словарь имён для субтитров"), ("support", "Поддержка"))])
     admin_commands = [BotCommand(command=c, description=d) for c, d in (
-        ("stats", "Статистика"), ("user", "Карточка пользователя: /user id или @username"),
+        ("stats", "Статистика"), ("last", "Последние ролики пользователей"),
+        ("user", "Карточка пользователя: /user id или @username"),
         ("broadcast", "Рассылка всем: /broadcast текст"), ("givepro", "Выдать Pro: /givepro id дней"))]
     for admin_id in ADMIN_IDS:  # админские команды в меню видят только админы
         try:
