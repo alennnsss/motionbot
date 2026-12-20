@@ -97,22 +97,7 @@ async def logout(request: web.Request):
 # ---------- обзор ----------
 
 async def dashboard(request: web.Request):
-    today = date.today().isoformat()
-    week = (date.today() - timedelta(days=7)).isoformat()
-    one = lambda sql, *a: db.query(sql, a)[0][0] or 0  # noqa: E731
-    cards = [
-        ("Пользователей", one("SELECT COUNT(*) FROM users")),
-        ("Новых за 7 дней", one("SELECT COUNT(*) FROM users WHERE created >= ?", week)),
-        ("Активны сегодня", one("SELECT COUNT(*) FROM users WHERE last_seen >= ?", today)),
-        ("Pro сейчас", one("SELECT COUNT(*) FROM users WHERE pro_until > ?", datetime.now().isoformat())),
-        ("Видео всего", one("SELECT COUNT(*) FROM videos WHERE is_edit = 0")),
-        ("Видео сегодня", one("SELECT COUNT(*) FROM videos WHERE is_edit = 0 AND created >= ?", today)),
-        ("Правок всего", one("SELECT COUNT(*) FROM videos WHERE is_edit = 1")),
-        ("Ошибок за 7 дней", one("SELECT COUNT(*) FROM videos WHERE status = 'error' AND created >= ?", week)),
-        ("Заработано ⭐", one("SELECT SUM(stars) FROM payments")),
-        ("⭐ за 30 дней", one("SELECT SUM(stars) FROM payments WHERE created >= ?",
-                              (date.today() - timedelta(days=30)).isoformat())),
-    ]
+    cards = db.stats()
     html = '<div class="cards">' + "".join(f'<div class="card"><div class="n">{n}</div><div class="l">{l}</div></div>'
                                            for l, n in cards) + "</div>"
 
@@ -252,19 +237,25 @@ async def payments(request: web.Request):
     return page(f"Оплаты · всего {total} ⭐", payments_table(rows))
 
 
+async def send_all(tg_bot, text: str) -> tuple[int, int]:
+    """Рассылка всем, кроме заблокированных. Возвращает (дошло, не дошло)."""
+    sent = failed = 0
+    for r in db.query("SELECT user_id FROM users WHERE COALESCE(blocked, 0) = 0"):
+        try:
+            await tg_bot.send_message(r["user_id"], text)
+            sent += 1
+        except Exception:
+            failed += 1  # пользователь заблокировал бота
+        await asyncio.sleep(0.05)  # Telegram разрешает ~30 сообщений в секунду
+    return sent, failed
+
+
 async def broadcast(request: web.Request):
     result = ""
     if request.method == "POST":
         text = str((await request.post()).get("text", "")).strip()
         if text:
-            sent = failed = 0
-            for r in db.query("SELECT user_id FROM users WHERE COALESCE(blocked, 0) = 0"):
-                try:
-                    await bot.send_message(r["user_id"], text)
-                    sent += 1
-                except Exception:
-                    failed += 1  # пользователь заблокировал бота
-                await asyncio.sleep(0.05)  # Telegram разрешает ~30 сообщений в секунду
+            sent, failed = await send_all(bot, text)
             result = f'<p style="color:#16702b">Отправлено: {sent}, не дошло: {failed}</p>'
     count = db.query("SELECT COUNT(*) FROM users WHERE COALESCE(blocked, 0) = 0")[0][0]
     return page("Рассылка", f"""{result}<form method="post" class="box">

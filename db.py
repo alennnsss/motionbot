@@ -291,3 +291,23 @@ def add_fix(user_id: int, wrong: str, right: str):
 
 def query(sql: str, args: tuple = ()) -> list[sqlite3.Row]:
     return conn.execute(sql, args).fetchall()
+
+
+def stats() -> list[tuple[str, int]]:
+    """Главные цифры бота: [(подпись, число)] — для админ-панели и /stats в Telegram."""
+    today = date.today().isoformat()
+    week = (date.today() - timedelta(days=7)).isoformat()
+    month = (date.today() - timedelta(days=30)).isoformat()
+    one = lambda sql, *a: query(sql, a)[0][0] or 0  # noqa: E731
+    return [
+        ("Пользователей", one("SELECT COUNT(*) FROM users")),
+        ("Новых за 7 дней", one("SELECT COUNT(*) FROM users WHERE created >= ?", week)),
+        ("Активны сегодня", one("SELECT COUNT(*) FROM users WHERE last_seen >= ?", today)),
+        ("Pro сейчас", one("SELECT COUNT(*) FROM users WHERE pro_until > ?", datetime.now().isoformat())),
+        ("Видео всего", one("SELECT COUNT(*) FROM videos WHERE is_edit = 0")),
+        ("Видео сегодня", one("SELECT COUNT(*) FROM videos WHERE is_edit = 0 AND created >= ?", today)),
+        ("Правок всего", one("SELECT COUNT(*) FROM videos WHERE is_edit = 1")),
+        ("Ошибок за 7 дней", one("SELECT COUNT(*) FROM videos WHERE status = 'error' AND created >= ?", week)),
+        ("Заработано ⭐", one("SELECT SUM(stars) FROM payments")),
+        ("⭐ за 30 дней", one("SELECT SUM(stars) FROM payments WHERE created >= ?", month)),
+    ]

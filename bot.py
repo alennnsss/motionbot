@@ -17,10 +17,11 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import (BotCommand, CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup,
+from aiogram.types import (BotCommand, BotCommandScopeChat, CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup,
                            KeyboardButton, LabeledPrice, Message, PreCheckoutQuery, ReactionTypeEmoji,
                            ReplyKeyboardMarkup)
 
+import admin
 import ai
 import db
 import edits
@@ -377,7 +378,7 @@ async def show(call: CallbackQuery, s: Session):
 # ---------- Поддержка: вопрос уходит админам, ответ админа (реплаем) — обратно человеку ----------
 
 support_waiting: set[int] = set()  # нажали «Поддержка», ждём вопрос
-SUPPORT_RE = re.compile(r"🆘 ID (\d+)")
+SUPPORT_RE = re.compile(r"(?:🆘|👤) ID (\d+)")  # вопрос в поддержку или карточка /user: реплай уходит клиенту
 
 
 def is_support_question(message: Message) -> bool:
@@ -556,6 +557,126 @@ async def cmd_givepro(message: Message):
         await message.answer("Формат: /givepro <user_id> <дней>")
 
 
+# ---------- Админ в Telegram: /stats, /user, /broadcast ----------
+
+IS_ADMIN = F.from_user.id.in_(ADMIN_IDS)
+broadcast_waiting: dict[int, str] = {}  # админ → текст рассылки, ждёт подтверждения кнопкой
+
+
+@dp.message(Command("stats"), IS_ADMIN)
+async def cmd_stats(message: Message):
+    await message.answer("📊 Статистика\n\n" + "\n".join(f"{label}: {n}" for label, n in db.stats()))
+
+
+def user_card(u) -> tuple[str, InlineKeyboardMarkup]:
+    uid = u["user_id"]
+    if u["blocked"]:
+        plan = "🚫 заблокирован"
+    elif db.is_pro(u):
+        plan = f"Pro до {u['pro_until'][:16].replace('T', ' ')}"
+    else:
+        plan = "Бесплатный"
+    one = lambda sql: db.query(sql, (uid,))[0][0] or 0  # noqa: E731
+    last = db.query("SELECT created, status, error FROM videos WHERE user_id = ? ORDER BY id DESC LIMIT 3", (uid,))
+    lines = [
+        f"👤 ID {uid} · {u['first_name'] or '—'}" + (f" · @{u['username']}" if u["username"] else ""),
+        f"Тариф: {plan}",
+        f"Разовых видео: {u['credits']} · видео с нуля: {u['scratch']} · бесплатных использовано: {u['free_used']} "
+        f"· сегодня: {u['used_today']}",
+        f"Роликов: {one('SELECT COUNT(*) FROM videos WHERE user_id = ? AND is_edit = 0')} · "
+        f"ошибок: {one("SELECT COUNT(*) FROM videos WHERE user_id = ? AND status = 'error'")} · "
+        f"оплатил: {one('SELECT SUM(stars) FROM payments WHERE user_id = ?')} ⭐",
+        f"Впервые: {(u['created'] or '—')[:16].replace('T', ' ')} · был: {(u['last_seen'] or '—')[:16].replace('T', ' ')}",
+    ]
+    if u["note"]:
+        lines.append(f"📝 {u['note']}")
+    for v in last:
+        lines.append(f"🎞 {(v['created'] or '')[:16].replace('T', ' ')} · {v['status']}"
+                     + (f" · {v['error'][:80]}" if v["error"] else ""))
+    lines.append("\nОтветь на это сообщение реплаем — текст уйдёт клиенту.")
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [b(text="➕ Pro 30 дней", callback_data=f"adm:pro:{uid}"), b(text="➕ 5 видео", callback_data=f"adm:cred:{uid}")],
+        [b(text="✅ Разблокировать" if u["blocked"] else "🚫 Заблокировать", callback_data=f"adm:block:{uid}")],
+    ])
+    return "\n".join(lines)[:4000], keyboard
+
+
+def find_user(q: str):
+    q = q.strip().lstrip("@")
+    rows = db.query("SELECT * FROM users WHERE user_id = ? OR lower(username) = lower(?)",
+                    (int(q) if q.isdigit() else -1, q)) if q else []
+    return rows[0] if rows else None
+
+
+@dp.message(Command("user"), IS_ADMIN)
+async def cmd_user(message: Message, command: CommandObject):
+    u = find_user(command.args or "")
+    if not u:
+        await message.answer("Формат: /user <id или @username>. Такого пользователя нет в базе." if command.args
+                             else "Формат: /user <id или @username>")
+        return
+    text, keyboard = user_card(u)
+    await message.answer(text, reply_markup=keyboard)
+
+
+@dp.callback_query(F.data.startswith("adm:"), IS_ADMIN)
+async def on_admin_action(call: CallbackQuery):
+    _, action, arg = call.data.split(":", 2)
+    if action == "bc":
+        text = broadcast_waiting.pop(call.from_user.id, None)
+        if arg != "go" or not text:
+            await call.message.edit_text("✖️ Рассылка отменена" if arg != "go" else "Рассылка уже отправлена или устарела")
+            await call.answer()
+            return
+        await call.message.edit_text("📤 Рассылаю... напишу, когда закончу")
+        await call.answer()
+
+        async def run():
+            sent, failed = await admin.send_all(bot, text)
+            await bot.send_message(call.from_user.id, f"✅ Рассылка готова: дошло {sent}, не дошло {failed} (заблокировали бота)")
+        asyncio.create_task(run())  # тысяча получателей — почти минута: бот в это время отвечает остальным
+        return
+    uid = int(arg)
+    done = {"pro": "Выдан Pro на 30 дней", "cred": "Добавлено 5 видео"}.get(action, "")
+    if action == "pro":
+        db.add_pro_days(uid, 30)
+    elif action == "cred":
+        db.add_credits(uid, 5)
+    elif action == "block":
+        db.set_blocked(uid, not db.is_blocked(uid))
+        done = "Заблокирован" if db.is_blocked(uid) else "Разблокирован"
+    u = find_user(str(uid))
+    if u:
+        text, keyboard = user_card(u)
+        try:
+            await call.message.edit_text(text, reply_markup=keyboard)
+        except TelegramBadRequest:
+            pass  # карточка не изменилась
+    await call.answer(f"✅ {done}" if done else "")
+
+
+@dp.message(Command("broadcast"), IS_ADMIN)
+async def cmd_broadcast(message: Message, command: CommandObject):
+    text = (command.args or "").strip()
+    if not text:
+        await message.answer("Формат: /broadcast текст сообщения (можно в несколько строк). Перед отправкой спрошу подтверждение.")
+        return
+    count = db.query("SELECT COUNT(*) FROM users WHERE COALESCE(blocked, 0) = 0")[0][0]
+    broadcast_waiting[message.from_user.id] = text
+    await message.answer(f"📣 Отправить это сообщение {count} пользователям?\n\n{text}"[:4000],
+                         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                             b(text=f"✅ Отправить всем ({count})", callback_data="adm:bc:go"),
+                             b(text="✖️ Отмена", callback_data="adm:bc:no")]]))
+
+
+async def notify_admins(text: str):
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(admin_id, text)
+        except Exception as e:
+            log.warning("Не предупредил админа %s: %s", admin_id, e)
+
+
 # ---------- Оплата Telegram Stars ----------
 
 @dp.callback_query(F.data.startswith("buy:"))
@@ -599,6 +720,9 @@ async def on_paid(message: Message):
         db.add_pro_days(user_id, p["days"])
     if "credits" in p:
         db.add_credits(user_id, p["credits"])
+    user = message.from_user
+    await notify_admins(f"⭐ Оплата {pay.total_amount} ⭐ · {p['title']}\n👤 ID {user_id} · {user.full_name}"
+                        + (f" · @{user.username}" if user.username else "") + f"\nКарточка: /user {user_id}")
     if "scratch" in p:
         db.add_scratch(user_id, p["scratch"])
         await ask_brief(message.chat.id, user_id)
@@ -1643,10 +1767,18 @@ async def main():
     await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in (
         ("start", "Что умеет бот"), ("create", "Видео с нуля"), ("me", "Баланс"), ("plans", "Тарифы"), ("videos", "Мои ролики"),
         ("ref", "Реферальная программа"), ("words", "Словарь имён для субтитров"), ("support", "Поддержка"))])
+    admin_commands = [BotCommand(command=c, description=d) for c, d in (
+        ("stats", "Статистика"), ("user", "Карточка пользователя: /user id или @username"),
+        ("broadcast", "Рассылка всем: /broadcast текст"), ("givepro", "Выдать Pro: /givepro id дней"))]
+    for admin_id in ADMIN_IDS:  # админские команды в меню видят только админы
+        try:
+            await bot.set_my_commands([*(await bot.get_my_commands()), *admin_commands],
+                                      scope=BotCommandScopeChat(chat_id=admin_id))
+        except Exception as e:
+            log.warning("Не показал админу %s его команды: %s", admin_id, e)
     for _ in range(WORKERS):
         asyncio.create_task(worker())
     if ADMIN_PASSWORD:
-        import admin
         await admin.start(bot, ADMIN_HOST, ADMIN_PORT)
         log.info("Админ-панель: http://%s:%s", "localhost" if ADMIN_HOST == "127.0.0.1" else ADMIN_HOST, ADMIN_PORT)
     else:

@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import bot  # noqa: E402
 import db  # noqa: E402
 from aiogram.client.session.base import BaseSession  # noqa: E402
-from aiogram.types import CallbackQuery, Chat, Message, PhotoSize, Update, User, Video  # noqa: E402
+from aiogram.types import CallbackQuery, Chat, Message, PhotoSize, SuccessfulPayment, Update, User, Video  # noqa: E402
 
 ids = itertools.count(1)
 sent = []  # что бот отправил: (метод, объект запроса)
@@ -224,7 +224,41 @@ async def main():
     await bot.handle_job(s7)
     assert seen and abs(seen[0] - 2) < 0.2 and not s7.extra and not list(s7.workdir.glob("clip*")), (seen, s7)
     bot.shutil.rmtree(s7.workdir)
-    print("ok: меню, баланс, мои ролики, рефералы, поддержка, склейка")
+
+    # админ в Telegram: статистика, карточка, кнопки, ответ реплаем, рассылка, уведомление об оплате
+    [(_, m)] = await say(900, "/stats")
+    assert "Пользователей:" in m.text and "Заработано ⭐:" in m.text, m.text
+    assert not [x for x in await say(1, "/stats") if "Пользователей" in (getattr(x[1], "text", "") or "")]  # не админу — нет
+    db.touch_user(1, "client_one", "Клиент")
+    [(_, card)] = await say(900, "/user @Client_One")
+    assert card.text.startswith("👤 ID 1 · Клиент · @client_one") and card.reply_markup, card.text
+    credits = db.get_user(1)["credits"]
+    await press(900, "adm:cred:1")
+    assert db.get_user(1)["credits"] == credits + 5
+    await press(900, "adm:block:1")
+    assert db.is_blocked(1)
+    await press(900, "adm:block:1")
+    assert not db.is_blocked(1)
+    await press(1, "adm:cred:1")  # не админ нажал чужую кнопку — ничего
+    assert db.get_user(1)["credits"] == credits + 5
+    out = await say(900, "привет от админа", reply_to_message=msg(900, card.text, ME))
+    assert any(n == "CopyMessage" and m.chat_id == 1 for n, m in out), out
+    [(_, m)] = await say(900, "/user 99999")
+    assert "нет в базе" in m.text
+    [(_, m)] = await say(900, "/broadcast Новые стили\nсубтитров!")
+    assert "Отправить это сообщение" in m.text and "Новые стили\nсубтитров!" in m.text
+    await press(900, "adm:bc:go")
+    await asyncio.sleep(0.5)
+    got = [m for n, m in sent if n == "SendMessage" and m.text == "Новые стили\nсубтитров!"]
+    report = [m for n, m in sent if n == "SendMessage" and "Рассылка готова" in (m.text or "")]
+    assert got and {m.chat_id for m in got} >= {1, 2} and report, (got, report)
+    out = await press(900, "adm:bc:go")  # повторное нажатие — второй рассылки нет
+    assert not [m for n, m in out if n == "SendMessage" and m.text == "Новые стили\nсубтитров!"]
+    out = await say(3, successful_payment=SuccessfulPayment(currency="XTR", total_amount=90, invoice_payload="one",
+                                                            telegram_payment_charge_id="c1", provider_payment_charge_id="p1"))
+    note = [m for n, m in out if n == "SendMessage" and m.chat_id == 900]
+    assert note and "⭐ Оплата 90 ⭐" in note[0].text and "/user 3" in note[0].text, out
+    print("ok: меню, баланс, мои ролики, рефералы, поддержка, склейка, админ: /stats, /user, /broadcast, оплаты")
 
 
 asyncio.run(main())
