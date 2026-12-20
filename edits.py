@@ -133,6 +133,16 @@ def apply_edits(text: str, o: EditOptions) -> list[str]:
         elif re.search(r"(добавь|сделай|нужны|включи|верни).*субтитр", t):
             o.subtitles = True
             done.append("добавляю субтитры")
+        if sub_ctx or re.search(r"перев[её]д|перевод", t):  # «субтитры на английском», «переведи на казахский»
+            asked = re.search(r"перев[её]д|перевод", t)  # без этого слова «на казахском» — язык речи (ниже), а не перевод
+            lang = ("en" if re.search(r"англ|english", t) else "kk" if asked and re.search(r"казах|қазақ", t)
+                    else "ru" if asked and re.search(r"русск", t) else None)
+            if re.search(r"(без перевод|не переводи|оригинальн\w* язык)", t):
+                o.sub_lang = ""
+                done.append("субтитры без перевода")
+            elif lang:
+                o.sub_lang, o.subtitles = lang, True
+                done.append(f"субтитры на языке: {lang}")
         if sub_ctx:
             if re.search(r"(больше|крупн|увелич)", t):
                 o.sub_size = _step(SIZES, o.sub_size, +1)
@@ -187,7 +197,9 @@ def apply_edits(text: str, o: EditOptions) -> list[str]:
         elif re.search(r"(цел.. фраз|предложени)", t):
             o.sub_words = 4  # больше 4 слов в строке не ставим: читается плохо
             done.append("по 4 слова")
-        if re.search(r"(казах|қазақ)", t):
+        if re.search(r"перев[её]д|перевод", t):
+            pass  # «переведи на казахский» — про субтитры, язык речи не трогаем
+        elif re.search(r"(казах|қазақ)", t):
             o.language = "kk"
             done.append("язык речи: казахский")
         elif re.search(r"(на русском|русский язык|по-русски)", t):
@@ -269,6 +281,13 @@ def apply_edits(text: str, o: EditOptions) -> list[str]:
         elif re.search(r"(оригинал|горизонт|16:9)", t):
             o.aspect = "orig"
             done.append("исходный формат")
+        if re.search(r"(по человеку|по центру человек|кадрир|без размыт\w* фон|без полос|на весь кадр)", t):
+            o.reframe = True
+            o.aspect = "9:16" if o.aspect == "orig" else o.aspect
+            done.append("кадр по человеку")
+        elif re.search(r"(видео целиком|с размыт\w* фон|не кадрир)", t):
+            o.reframe = False
+            done.append("видео целиком на размытом фоне")
 
         # --- цвет картинки ---
         if re.search(r"(цвет|ярк|тепл|тёпл|холодн|ч/б|ч[её]рно-бел|кино)", t) and not sub_ctx:

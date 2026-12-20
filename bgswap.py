@@ -62,3 +62,29 @@ def person_mask(src: Path, dst: Path, fit: tuple[int, int], start: float, length
     if writer.returncode != 0 or i == 0:
         raise RuntimeError("Не получилось вырезать человека из кадра")
     log.info("Маска человека: %d кадров", i)
+
+
+def person_columns(src: Path, times: list[float], width: int = 320) -> np.ndarray | None:
+    """Где по горизонтали человек: доля «человека» в каждом столбце кадра шириной width, сумма по кадрам times.
+    Каждый кадр — отдельно, без памяти модели: край грубее, но для поиска центра хватает. None — человека не нашли."""
+    import onnxruntime as ort
+
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = int(CPU_THREADS)
+    net = ort.InferenceSession(str(MODEL), options, providers=["CPUExecutionProvider"])
+    total, area = None, 0
+    for t in times:
+        out = subprocess.run([FFMPEG, "-loglevel", "error", "-ss", f"{t:.3f}", "-i", str(src), "-frames:v", "1",
+                              "-vf", f"scale={width}:-2", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True)
+        if out.returncode != 0 or not out.stdout or len(out.stdout) % (width * 3):
+            continue
+        h = len(out.stdout) // (width * 3)
+        frame = np.frombuffer(out.stdout, np.uint8).reshape(h, width, 3).transpose(2, 0, 1)[None].astype(np.float32) / 255
+        _, alpha, *_ = net.run(None, {"src": frame, "downsample_ratio": np.array([1.0], np.float32),
+                                      **{f"r{k}i": np.zeros((1, 1, 1, 1), np.float32) for k in range(1, 5)}})
+        cols = alpha[0, 0].sum(axis=0)
+        area += h * width
+        total = cols if total is None else total + cols
+    if total is None or total.sum() < 0.02 * area:  # меньше пары процентов кадра — человека нет
+        return None
+    return total / total.sum()

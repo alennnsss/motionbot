@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT))
 import ai  # noqa: E402
 import bot  # noqa: E402  импорт = все обработчики и клавиатуры собираются
 import edits  # noqa: E402
+import subs  # noqa: E402
 from editor import EditOptions  # noqa: E402
 
 # меню и вопросы
@@ -170,6 +171,27 @@ for fact in ("70% выручки", "Harvard Mark II", "Министерство 
     assert any(e[3].endswith("}" + fact.split()[0]) for e in events) and ("\\fscx70" in str(events).replace("\\\\", "\\")) == ("%" in fact), fact
 # поиск фото идёт параллельно, но порядок результатов — как у запросов
 assert editor.parallel(lambda x: (time.sleep(0.1 * (3 - x)), x)[1], range(3)) == [0, 1, 2]
-print("ok: импорт, меню, правки, проверка ответов ИИ, образцы плана, поиск фото с проверкой")
+# кадр по человеку: рамка там, где больше всего человека; двое по краям в рамку не влезут — не кадрируем
+assert editor.crop_x([0, 0, 0, 0, 0, 0, 0.3, 0.4, 0.3, 0], 0.3) == 6 / 7
+assert editor.crop_x([0.5, 0.5, 0, 0, 0], 0.4) == 0.0
+assert editor.crop_x([0.45, 0, 0, 0, 0, 0, 0, 0, 0, 0.55], 0.3) is None
+o = EditOptions()
+edits.apply_edits("кадрируй по человеку", o)
+assert o.reframe and o.aspect == "9:16"
+edits.apply_edits("покажи видео целиком", o)
+assert not o.reframe
+assert ai._valid("reframe", True, False) is True
+o = EditOptions()
+edits.apply_edits("переведи субтитры на казахский", o)
+assert o.sub_lang == "kk" and o.language == "auto" and o.subtitles
+edits.apply_edits("субтитры на казахском", o)
+assert o.language == "kk"
+edits.apply_edits("субтитры на английском", o)
+assert o.sub_lang == "en"
+edits.apply_edits("субтитры без перевода", o)
+assert o.sub_lang == ""
+lines = subs.retime([[[0.0, 0.5, "Привет"], [0.5, 2.0, "друзья!"]]], ["Hello friends!"])
+assert [w[2] for w in lines[0]] == ["Hello", "friends!"] and lines[0][0][0] == 0.0 and abs(lines[0][-1][1] - 2.0) < 1e-9
+print("ok: импорт, меню, правки, проверка ответов ИИ, образцы плана, поиск фото с проверкой, кадр по человеку")
 
 sys.exit(subprocess.call([sys.executable, str(ROOT / "tools" / "broll_check.py")]))

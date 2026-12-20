@@ -61,8 +61,10 @@ class EditOptions:
     fades: bool = False
     color: bool = False
     aspect: str = "orig"
+    reframe: bool = False  # горизонтальное видео в вертикальный кадр: обрезать по человеку, а не ставить на размытый фон
     max_len: int = 0
     language: str = "auto"
+    sub_lang: str = ""  # перевод субтитров: "" = на языке речи, "ru" / "kk" / "en"
     # настройки субтитров
     sub_color: str = "white"  # ключ из styles.COLORS или свой цвет "#RRGGBB"
     sub_font: str = "Montserrat Medium"
@@ -392,6 +394,42 @@ def _cached_cut(src: Path, workdir: Path, duration: float, notes: list) -> Path:
     removed = json.loads(info.read_text())["removed"]
     notes.append(f"✂️ Убрано пауз: {removed:.1f} сек" if removed else "✂️ Пауз не найдено")
     return cut if cut.exists() else src
+
+
+def reframe(base: Path, workdir: Path, aspect: str, notes: list, on_step) -> Path:
+    """Широкое видео в узкий кадр: кадр заполнен целиком, а не полосой на размытом фоне, человек в центре.
+    shortcut: одно положение на весь ролик; если человек ходит по кадру — вести рамку за ним по кадрам."""
+    W, H, fit = frame_sizes(base, aspect)
+    if fit[1] >= H * 0.9:  # видео и так почти заполняет кадр
+        return base
+    dst = workdir / f"reframe_{base.stem}_{aspect.replace(':', 'x')}.mp4"
+    if dst.exists():
+        notes.append("🎯 Кадр по человеку")
+        return dst
+    on_step("🎯 Ищу человека в кадре...")
+    duration = get_duration(base)
+    times = [duration * (i + 0.5) / 8 for i in range(8)]
+    cols = bgswap.person_columns(base, times)
+    sw = fit[0] * H / fit[1]  # ширина видео, растянутого на всю высоту кадра
+    x = crop_x(cols, W / sw) if cols is not None else None
+    if x is None:
+        notes.append("🎯 Кадр по человеку не сделал: не нашёл в кадре одного человека, оставил видео целиком")
+        return base
+    run([FFMPEG, "-y", "-i", str(base), "-vf", f"scale=-2:{H},crop={W}:{H}:(iw-{W})*{x:.4f}:0,setsar=1",
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-c:a", "copy", str(dst)])
+    notes.append("🎯 Кадр по человеку")
+    return dst
+
+
+def crop_x(cols, share: float) -> float | None:
+    """Где поставить рамку шириной share (доля ширины кадра), чтобы в неё попало больше всего человека.
+    Возвращает сдвиг от 0 (левый край) до 1 (правый) или None, если человек в рамку не помещается (двое по краям)."""
+    n, k = len(cols), max(1, round(len(cols) * share))
+    sums = [sum(cols[i:i + k]) for i in range(n - k + 1)]
+    best = max(range(len(sums)), key=sums.__getitem__)
+    if sums[best] < 0.6:
+        return None
+    return best / (n - k) if n > k else 0.5
 
 
 def words_cache(base: Path, workdir: Path, opt: EditOptions, hot: str) -> Path:
@@ -884,6 +922,8 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         notes.append(f"⏱ Длина: {length:.1f} сек")
 
     # --- размеры кадра ---
+    if opt.reframe and opt.aspect in SIZES:
+        base = reframe(base, workdir, opt.aspect, notes, on_step)
     W, H, fit = frame_sizes(base, opt.aspect)
 
     # --- субтитры, хук, ключевые слова (один файл .ass) ---
@@ -904,6 +944,18 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
                 notes.append("Субтитры не добавлены: не удалось распознать речь. Попробуй выбрать язык.")
             else:
                 notes.append(f"💬 Субтитры, строк: {len(lines)}")
+    if lines and opt.sub_lang:
+        if not use_ai:
+            notes.append("🌐 Субтитры не переведены: перевод делает ИИ, он сейчас недоступен")
+        else:
+            on_step("🌐 Перевожу субтитры...")
+            texts = [" ".join(w[2] for w in ln) for ln in lines]
+            done = ai_cached(workdir, f"tr_{opt.sub_lang}", "\n".join(texts), lambda: ai.translate(texts, opt.sub_lang), None)
+            if done:
+                lines = subs.retime(lines, done)
+                notes.append(f"🌐 Субтитры переведены: {ai.LANGS[opt.sub_lang]}")
+            else:
+                notes.append("🌐 Субтитры не переведены: ИИ не ответил, оставил язык речи")
     if lines and (opt.sub_keywords or opt.sub_emotions):
         if not use_ai:
             if opt.sub_keywords:

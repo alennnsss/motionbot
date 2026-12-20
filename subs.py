@@ -96,6 +96,22 @@ def build_lines(words: list, opt, start: float, end: float) -> list[list]:
     return lines
 
 
+def retime(lines: list[list], texts: list[str]) -> list[list]:
+    """Переведённые строки на время исходных: слова делят время строки по длине (точного времени слов перевода нет)."""
+    result = []
+    for line, text in zip(lines, texts):
+        words = text.split() or [w[2] for w in line]
+        t0, t1 = line[0][0], line[-1][1]
+        total, at = sum(len(w) + 1 for w in words), t0
+        chunk = []
+        for w in words:
+            step = (t1 - t0) * (len(w) + 1) / total
+            chunk.append([at, at + step, w])
+            at += step
+        result.append(chunk)
+    return result
+
+
 @lru_cache(maxsize=32)
 def _font_k(font_name: str):
     """Шрифт PIL и множитель: ширина текста в пикселях libass = getlength(...) * k * размер.

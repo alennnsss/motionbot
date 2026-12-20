@@ -56,6 +56,16 @@ OLLAMA_VISION_MODEL = os.getenv("OLLAMA_VISION_MODEL", "qwen3.5:9b").strip()
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
 CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-opus-5-5").strip()
 
+# Бесплатный облачный ИИ с OpenAI-совместимым API: NVIDIA NIM, Google Gemini, Groq, OpenRouter, Qwen (DashScope).
+# Работает и на сервере, где нет Ollama. Порядок: Claude → этот ИИ → Ollama; кто не ответил, за того отвечает следующий.
+# По умолчанию Google Gemini 3.8 Flash (бесплатный тариф, видит картинки): достаточно вписать LLM_API_KEY из aistudio.google.com
+LLM_API_URL = (os.getenv("LLM_API_URL") or "https://generativelanguage.googleapis.com/v1beta/openai").strip().rstrip("/")
+LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
+LLM_MODEL = (os.getenv("LLM_MODEL") or "gemini-3.8-flash").strip()
+# модель, которая видит картинки; "none" = кадры и фото не шлём
+LLM_VISION_MODEL = (os.getenv("LLM_VISION_MODEL") or LLM_MODEL).strip()
+LLM_VISION_MODEL = "" if LLM_VISION_MODEL == "none" else LLM_VISION_MODEL
+
 # Админ-панель: http://localhost:8080 (пусто = выключена)
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "").strip()
 ADMIN_HOST = os.getenv("ADMIN_HOST", "127.0.0.1")  # 127.0.0.1 = открывается только на этом компьютере

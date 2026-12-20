@@ -1,4 +1,5 @@
-"""ИИ бота: Claude API, если в .env есть ANTHROPIC_API_KEY, иначе бесплатная локальная модель Ollama (ollama.com).
+"""ИИ бота: Claude API (ANTHROPIC_API_KEY), бесплатный облачный ИИ с OpenAI-совместимым API (LLM_API_URL: NVIDIA, Gemini,
+Groq, OpenRouter, Qwen) и локальная Ollama (ollama.com) — по очереди, кто доступен и ответил.
 
 Что делает:
 - понимает правки любыми словами («сделай повеселее», «подпись жирнее и пожелтее»);
@@ -12,7 +13,9 @@ import base64
 import io
 import json
 import logging
+import re
 import time
+import urllib.error
 import urllib.request
 
 from PIL import Image
@@ -20,8 +23,8 @@ from PIL import Image
 import slides
 import styles
 import subs
-from config import (ANTHROPIC_API_KEY, CLAUDE_MODEL, MUSIC_DIR, OLLAMA_MODEL, OLLAMA_URL, OLLAMA_VISION_MODEL,
-                    SFX_DIR)
+from config import (ANTHROPIC_API_KEY, CLAUDE_MODEL, LLM_API_KEY, LLM_API_URL, LLM_MODEL, LLM_VISION_MODEL, MUSIC_DIR,
+                    OLLAMA_MODEL, OLLAMA_URL, OLLAMA_VISION_MODEL, SFX_DIR)
 
 log = logging.getLogger("motionbot.ai")
 _checked = {}  # модель → (когда проверяли, есть ли)
@@ -32,10 +35,26 @@ MUSIC_CHOICES = ["ai", "random", *sorted(p.name for p in MUSIC_DIR.glob("*.mp3")
 SFX_CHOICES = ["ai", "random", *sorted(p.name for p in (SFX_DIR / "whoosh").glob("*.mp3"))]
 
 
-def available(model: str = OLLAMA_MODEL) -> bool:
-    """Есть ли ИИ: ключ Claude или запущенная Ollama со скачанной моделью. Ollama проверяем не чаще раза в минуту."""
-    if ANTHROPIC_API_KEY:
-        return time.time() > _key_bad_until  # Claude умеет всё, включая картинки
+def _claude_ok() -> bool:
+    return bool(ANTHROPIC_API_KEY) and time.time() > _key_bad_until
+
+
+def _llm_model(vision: bool = False) -> str:
+    """Модель облачного OpenAI-совместимого ИИ для задачи; "" — не настроен или нет модели, которая видит картинки."""
+    if not (LLM_API_URL and LLM_API_KEY and LLM_MODEL):
+        return ""
+    return LLM_VISION_MODEL if vision else LLM_MODEL
+
+
+def available(model: str = OLLAMA_MODEL, vision: bool = False) -> bool:
+    """Есть ли ИИ: Claude, облачный OpenAI-совместимый или запущенная Ollama со скачанной моделью.
+    vision — нужна модель, которая видит картинки. Ollama проверяем не чаще раза в минуту."""
+    if _claude_ok() or _llm_model(vision):  # Claude умеет всё, включая картинки
+        return True
+    return _ollama_has(model)
+
+
+def _ollama_has(model: str) -> bool:
     if not model:
         return False
     when, ok = _checked.get(model, (0.0, False))
@@ -57,10 +76,78 @@ def available(model: str = OLLAMA_MODEL) -> bool:
 def ask_json(system: str, user: str, timeout: int = 120, examples: list | None = None,
              model: str = OLLAMA_MODEL, images: list | None = None) -> dict:
     """examples: [(вопрос, ответ)] — образцы, как отвечать (few-shot), идут перед настоящим вопросом.
-    images: картинки (base64) к вопросу — для модели, которая видит."""
-    if ANTHROPIC_API_KEY:
-        return _ask_claude(system, user, timeout, examples, images)
-    shots =[{"role": r, "content": c} for q, a in examples or [] for r, c in (("user", q), ("assistant", a))]
+    images: картинки (base64) к вопросу — для модели, которая видит.
+    Спрашивает по очереди Claude, облачный ИИ, Ollama: упал или отказал один — отвечает следующий."""
+    must_see = bool(images) and model != OLLAMA_MODEL  # без картинок вопрос теряет смысл (проверка фото, слайд)
+    tries = []
+    if _claude_ok():
+        tries.append(("Claude", lambda: _ask_claude(system, user, timeout, examples, images)))
+    llm = _llm_model(vision=True) if images else ""
+    if llm or (not must_see and _llm_model()):  # нет модели со зрением — кадры лишь подсказка, спросим текстом
+        tries.append((llm or LLM_MODEL, lambda: _ask_openai(llm or LLM_MODEL, system, user, timeout, examples,
+                                                             images if llm else None)))
+    if _ollama_has(model):
+        tries.append((model, lambda: _ask_ollama(system, user, timeout, examples, model, images)))
+    if not tries:
+        raise RuntimeError("ИИ недоступен: нет ключа Claude, облачного ИИ и запущенной Ollama")
+    for i, (name, ask) in enumerate(tries):
+        try:
+            return ask()
+        except Exception as e:
+            if i == len(tries) - 1:
+                raise
+            log.warning("%s не ответил (%s), спрашиваю %s", name, str(e)[:200], tries[i + 1][0])
+
+
+def _json_from(text: str) -> dict:
+    """Ответ модели → JSON: рассуждения <think>…</think> и ```json вокруг отбрасываем."""
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+    return json.loads(text[text.find("{"):text.rfind("}") + 1])
+
+
+def _ask_openai(model: str, system: str, user: str, timeout: int, examples: list | None, images: list | None) -> dict:
+    """OpenAI-совместимый API (NVIDIA NIM, Gemini, Groq, OpenRouter, Qwen). response_format не шлём: его понимают не все."""
+    shots = [{"role": r, "content": c} for q, a in examples or [] for r, c in (("user", q), ("assistant", a))]
+    content = [{"type": "text", "text": user}, *({"type": "image_url", "image_url": {"url": f"data:{_media_type(i)};base64,{i}"}}
+                                                for i in images)] if images else user
+    body = json.dumps({
+        "model": model, "temperature": 0.2, "max_tokens": 8000,
+        "messages": [{"role": "system", "content": system + "\nОтвечай только JSON-объектом, без пояснений и без ```."},
+                     *shots, {"role": "user", "content": content}],
+    }).encode()
+    req = urllib.request.Request(f"{LLM_API_URL}/chat/completions", data=body, headers={
+        "Content-Type": "application/json", "Authorization": f"Bearer {LLM_API_KEY}", "User-Agent": "motionbot"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        detail = e.read()[:300].decode(errors="replace")
+        if e.code in (401, 403):  # громко: иначе неверный ключ прячется за запасным ИИ и никто не замечает
+            log.error("Облачный ИИ %s не принял LLM_API_KEY (%s): %s", LLM_API_URL, e.code, detail)
+        raise RuntimeError(f"{model}: HTTP {e.code} {detail}") from e
+    text = data["choices"][0]["message"].get("content") or ""
+    log.info("%s ответил: %s", model, text[:500])
+    return _json_from(text)
+
+
+def llm_error() -> str | None:
+    """Проверка облачного ИИ при запуске (бесплатный запрос списка моделей): текст ошибки или None."""
+    if not _llm_model():
+        return None
+    req = urllib.request.Request(f"{LLM_API_URL}/models", headers={"Authorization": f"Bearer {LLM_API_KEY}",
+                                                                   "User-Agent": "motionbot"})
+    try:
+        with urllib.request.urlopen(req, timeout=15):
+            return None
+    except urllib.error.HTTPError as e:
+        return f"HTTP {e.code}" if e.code in (401, 403) else None  # 404 и т.п.: провайдер без /models, ключ не при чём
+    except Exception as e:
+        log.warning("Не проверил облачный ИИ: %s", e)
+        return None
+
+
+def _ask_ollama(system: str, user: str, timeout: int, examples: list | None, model: str, images: list | None) -> dict:
+    shots = [{"role": r, "content": c} for q, a in examples or [] for r, c in (("user", q), ("assistant", a))]
     question = {"role": "user", "content": user, **({"images": images} if images else {})}
     body = json.dumps({
         "model": model,
@@ -133,7 +220,7 @@ def _ask_claude(system: str, user: str, timeout: int, examples: list | None, ima
         raise RuntimeError(f"Claude отказался отвечать: {resp.stop_details}")
     text = "".join(b.text for b in resp.content if b.type == "text")
     log.info("Claude ответил: %s", text[:500])
-    return json.loads(text[text.find("{"):text.rfind("}") + 1])
+    return _json_from(text)
 
 
 # ---------- 1. Правки свободным текстом ----------
@@ -146,10 +233,12 @@ FIELDS = {
     "color": "bool — цветокоррекция",
     "photos": "bool — фото в ролике",
     "aspect": '"9:16" | "1:1" | "4:5" | "orig"',
+    "reframe": "bool — широкое видео в вертикальный кадр: обрезать по человеку на весь кадр, а не ставить полосой на размытый фон",
     "max_len": "int — максимальная длина в секундах, 0 = без ограничения",
     "trim_start": "float — сколько секунд отрезать в начале",
     "trim_end": "float — сколько секунд отрезать в конце",
     "language": '"auto" | "ru" | "kk"',
+    "sub_lang": '"" (на языке речи) | "ru" | "kk" | "en" — перевести субтитры',
     "sub_color": f'{" | ".join(styles.COLOR_HEX)} или свой цвет "#RRGGBB"',
     "sub_font": " | ".join(f'"{t}"' for t, _, _ in styles.FONTS),
     "sub_size": '"S" | "M" | "L" | "XL"',
@@ -196,7 +285,7 @@ EDIT_SYSTEM = (
 def _valid(field: str, value, current):
     """Проверяем значение от ИИ: тип и допустимые варианты. Неверное — None."""
     allowed = {
-        "aspect": {"9:16", "1:1", "4:5", "orig"}, "language": {"auto", "ru", "kk"},
+        "aspect": {"9:16", "1:1", "4:5", "orig"}, "language": {"auto", "ru", "kk"}, "sub_lang": {"", "ru", "kk", "en"},
         "sub_size": {"S", "M", "L", "XL"}, "sub_pos": {"bottom", "center", "top"},
         "sub_style": {"outline", "caps"}, "music_volume": {"low", "mid", "high"},
         "color_preset": {"bright", "warm", "cold", "cinema", "bw"}, "photo_mode": {"overlay", "background", "mix"},
@@ -412,7 +501,7 @@ def clean_plan(data: dict, sents: list[dict]) -> dict:
 # ---------- 2в. «ИИ смонтирует всё сам»: настройки, музыка, вжухи ----------
 
 AUTO_FIELDS = ["cut_silence", "remove_fillers", "subtitles", "sub_keywords", "sub_emotions", "audio_clean",
-               "color", "color_preset", "fades", "aspect", "max_len", "hook", "hook_text", "cta", "cta_text", "cta_bg",
+               "color", "color_preset", "fades", "aspect", "reframe", "max_len", "hook", "hook_text", "cta", "cta_text", "cta_bg",
                "ai_plan", "facts", "music_volume", "sfx_volume"]  # музыка и вжухи есть всегда
 
 AUTO_SYSTEM = (
@@ -566,7 +655,7 @@ def _small_jpg(path) -> str:
 def pick_images(paths: list, query: str, said: str = "", logo: bool = False) -> list[int] | None:
     """Модель сравнивает найденные картинки и возвращает номера подходящих, лучшая первой.
     None — сравнить нечем (модели нет), тогда берём как нашлось."""
-    if not available(OLLAMA_VISION_MODEL):
+    if not available(OLLAMA_VISION_MODEL, vision=True):
         return None
     data = ask_json(
         "Ты монтажёр Reels и выбираешь картинку, которая появится, пока человек говорит фразу. Картинки пронумерованы по "
@@ -648,6 +737,23 @@ def keywords(lines: list[str]) -> list[tuple[int, str, str]]:
         if 0 <= line < len(lines) and word:
             result.append((line, word, emotion))
     return result
+
+
+LANGS = {"ru": "русский", "kk": "қазақша", "en": "English"}
+
+
+def translate(lines: list[str], lang: str) -> list[str] | None:
+    """Перевод строк субтитров. None — ответ не подошёл (не столько строк), тогда оставляем язык речи."""
+    data = ask_json(
+        f"Переведи строки субтитров короткого ролика на язык: {LANGS[lang]}. Переводи смысл, живой разговорной речью, "
+        "коротко: строка перевода не длиннее исходной больше чем в полтора раза. Имена, бренды и термины не переводи. "
+        "Строка уже на нужном языке — оставь как есть. Сколько строк пришло, столько и верни, в том же порядке. "
+        "Ответь JSON: {\"lines\": [\"...\"]}.",
+        json.dumps(lines, ensure_ascii=False))
+    out = data.get("lines") if isinstance(data, dict) else None
+    if not (isinstance(out, list) and len(out) == len(lines) and all(isinstance(x, str) and x.strip() for x in out)):
+        return None
+    return [x.strip() for x in out]
 
 
 # ---------- 5. Хук-заголовок, исправления, описание ----------

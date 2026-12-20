@@ -142,6 +142,8 @@ def questions_for(option: str) -> list:
              [("✅ Да", True), ("Нет", False)]),
             ("language", "🗣 На каком языке говорят в видео?",
              [("Определить сам", "auto"), ("Русский", "ru"), ("Қазақша", "kk")]),
+            ("sub_lang", "🌐 Перевести субтитры? (делает ИИ)",
+             [("Нет, как говорят", ""), ("🇷🇺 На русский", "ru"), ("🇰🇿 Қазақшаға", "kk"), ("🇬🇧 На английский", "en")]),
         ]
     if option == "term_images":
         return [PHOTO_STYLE_Q]
@@ -219,13 +221,13 @@ LABELS = {
     "term_images": "🧠 Картинки к словам (Python, Алматы…)", "photos": "🖼 Мои фото или поиск",
     "hook": "🪝 Заголовок или начальный слайд", "cta": "🏁 Финальный слайд", "fades": "✨ Плавное начало и конец",
     "cut_silence": "✂️ Убрать паузы", "remove_fillers": "🧹 Убрать «э-э», «ну»", "smart_cut": "🤖 Оставить лучший момент",
-    "color": "🎨 Цветокоррекция",
+    "color": "🎨 Цветокоррекция", "reframe": "🎯 Кадр по человеку (горизонтальное видео)",
 }
 GROUPS = {
     "sound": ("🎵 Звук", ["music", "sfx", "audio_clean"]),
     "pics": ("🖼 Картинки", ["ai_plan", "facts", "term_images", "photos"]),
     "slides": ("🎬 Начало и конец", ["hook", "cta", "fades"]),
-    "clean": ("✂️ Чистка и кадр", ["cut_silence", "remove_fillers", "smart_cut", "color"]),
+    "clean": ("✂️ Чистка и кадр", ["cut_silence", "remove_fillers", "smart_cut", "color", "reframe"]),
 }
 
 
@@ -825,6 +827,8 @@ async def on_option(call: CallbackQuery):
         setattr(o, name, not getattr(o, name))
         if getattr(o, name):
             s.quiz = questions_for(name)  # включили опцию — задаём вопросы
+        if name == "reframe" and o.reframe and o.aspect == "orig":
+            o.aspect = "9:16"  # кадрировать есть смысл только в вертикаль или квадрат
         if name == "smart_cut" and o.smart_cut and not o.max_len:
             o.max_len = 60  # лучший момент имеет смысл только с ограничением длины
         if name in ("ai_plan", "facts") and getattr(o, name) and not ai.available():
@@ -1653,6 +1657,15 @@ async def main():
         for admin_id in ADMIN_IDS:
             try:
                 await bot.send_message(admin_id, "⚠️ Claude не принял ANTHROPIC_API_KEY, поэтому все функции ИИ выключены. "
+                                                 "Поставь рабочий ключ в переменных сервера.")
+            except Exception as e:
+                log.warning("Не предупредил админа %s о ключе: %s", admin_id, e)
+    bad_llm = await asyncio.to_thread(ai.llm_error)
+    if bad_llm:
+        log.error("Облачный ИИ не принял LLM_API_KEY: %s", bad_llm)
+        for admin_id in ADMIN_IDS:
+            try:
+                await bot.send_message(admin_id, f"⚠️ Облачный ИИ ({bad_llm}) не принял LLM_API_KEY: он не подменит Claude. "
                                                  "Поставь рабочий ключ в переменных сервера.")
             except Exception as e:
                 log.warning("Не предупредил админа %s о ключе: %s", admin_id, e)
