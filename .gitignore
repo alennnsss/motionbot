@@ -4,5 +4,10 @@ venv/
 __pycache__/
 work/
 *.db
-music/*
-!music/README.md
+previews/music/
+cache/
+voices/
+training/data/
+training/out/
+training/out-try/
+training/venv/

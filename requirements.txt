@@ -1,0 +1,15 @@
+aiogram>=3.34,<4
+faster-whisper>=1.1
+python-dotenv>=1.0
+numpy
+yt-dlp
+onnxruntime
+pillow
+anthropic>=2.16,<3
+piper-tts>=1.9,<2
+# GigaAM (распознавание речи, ASR_ENGINE=gigaam); torch ставится отдельно, CPU-сборка (Dockerfile)
+transformers>=4.57,<5
+omegaconf
+sentencepiece
+soundfile
+tqdm
