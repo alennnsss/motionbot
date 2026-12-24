@@ -95,6 +95,14 @@ def is_pro(user: sqlite3.Row) -> bool:
     return bool(user["pro_until"]) and datetime.fromisoformat(user["pro_until"]) > datetime.now()
 
 
+def is_paid(user_id: int) -> bool:
+    """Купил разовое видео или Pro: таким можно присылать тяжёлые видео ссылкой."""
+    if not LIMITS_ENABLED or user_id in ADMIN_IDS:
+        return True
+    user = get_user(user_id)
+    return user["credits"] > 0 or is_pro(user)
+
+
 def check_quota(user_id: int, duration: float) -> tuple[bool, str, str]:
     """Можно ли обработать видео. Возвращает (можно, причина_отказа, что_списать: "" / free / pro / credit)."""
     if not LIMITS_ENABLED or user_id in ADMIN_IDS:

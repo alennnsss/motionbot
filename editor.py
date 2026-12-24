@@ -323,6 +323,29 @@ def download_audio_link(url: str, workdir: Path) -> Path:
     return files[0]
 
 
+def download_video_link(url: str, dst: Path, max_mb: int):
+    """Видео по ссылке (Google Диск, Яндекс Диск, Dropbox, прямая ссылка) через yt-dlp: в обход лимита Telegram в 20 МБ."""
+    import yt_dlp
+
+    opts = {
+        "format": "bv*+ba/b",
+        "merge_output_format": "mp4",
+        "noprogress": True,
+        "outtmpl": str(dst.parent / "link.%(ext)s"),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "max_filesize": max_mb * 1024 * 1024,
+        "ffmpeg_location": str(Path(FFMPEG).parent) if "/" in FFMPEG or "\\" in FFMPEG else None,
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        ydl.extract_info(url, download=True)
+    files = [f for f in dst.parent.glob("link.*") if not f.name.endswith(".part")]
+    if not files:  # yt-dlp молча пропускает файл больше max_filesize
+        raise RuntimeError(f"файл больше {max_mb} МБ или не скачался")
+    files[0].rename(dst)
+
+
 # ---------- Главная функция ----------
 
 def frame_sizes(path: Path, aspect: str) -> tuple[int, int, tuple[int, int]]:

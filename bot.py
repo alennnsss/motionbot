@@ -472,7 +472,9 @@ async def on_menu_go(message: Message):
     if not ok:
         await message.answer(reason, reply_markup=plans_keyboard())
         return
-    await message.answer(f"🎬 Пришли видео: до {plans.PRO_MAX_SEC // 60} минут и до {MAX_DOWNLOAD_MB} МБ.", reply_markup=MENU)
+    await message.answer(f"🎬 Пришли видео: до {plans.PRO_MAX_SEC // 60} минут и до {MAX_DOWNLOAD_MB} МБ.\n"
+                         f"Тяжелее — пришли ссылку на Google Диск, Яндекс Диск или Dropbox (до {plans.LINK_MAX_MB} МБ, "
+                         "для купивших видео или Pro).", reply_markup=MENU)
 
 
 @dp.message(Command("videos"))
@@ -891,7 +893,8 @@ async def on_video(message: Message):
     if size_mb > MAX_DOWNLOAD_MB:
         await message.answer(
             f"Файл {size_mb:.0f} МБ, а Telegram даёт ботам скачивать только до {MAX_DOWNLOAD_MB} МБ.\n"
-            "Сожми видео (например, экспорт в 720p) и отправь снова."
+            "Сожми видео (например, экспорт в 720p) и отправь снова.\n"
+            f"Или пришли ссылку на Google Диск, Яндекс Диск или Dropbox — до {plans.LINK_MAX_MB} МБ, для купивших видео или Pro."
         )
         return
 
@@ -927,6 +930,11 @@ async def on_video(message: Message):
             await message.answer("😔 Не смог открыть этот файл. Отправь его как видео, а не файлом.")
             return
 
+    await accept_video(message, media.file_id, duration, workdir)
+
+
+async def accept_video(message: Message, file_id: str, duration: float, workdir: Path | None):
+    """Видео прошло проверку размера. workdir — если файл уже скачан в workdir/input.mp4."""
     old = sessions.get(message.from_user.id)
     # ещё одно видео до начала монтажа (свежая сессия) — склеиваем с прошлым, а не начинаем заново
     if (old and not old.busy and not old.has_result and not old.script and old.workdir.exists()
@@ -944,7 +952,7 @@ async def on_video(message: Message):
         if workdir:
             (workdir / "input.mp4").rename(old.workdir / f"clip{n}.mp4")
             shutil.rmtree(workdir, ignore_errors=True)
-        old.extra.append(media.file_id)
+        old.extra.append(file_id)
         old.duration = total
         await send_screen(old, f"🔗 Видео №{n + 1} добавлено — склею все {n + 1} по порядку ({total:.0f} сек). "
                                "Начать заново — «✖️ Отмена».\n\n")
@@ -967,7 +975,7 @@ async def on_video(message: Message):
         shutil.rmtree(old.workdir, ignore_errors=True)
     drop_old_sessions()
 
-    s = Session(user_id=message.from_user.id, chat_id=message.chat.id, file_id=media.file_id,
+    s = Session(user_id=message.from_user.id, chat_id=message.chat.id, file_id=file_id,
                 duration=duration, workdir=workdir or new_workdir())
     sessions[s.user_id] = s
     await send_screen(s)
@@ -1368,8 +1376,42 @@ AUDIO_SITES = ("tiktok.com", "youtube.com", "youtu.be", "instagram.com", "soundc
                "vk.com", "music.apple.com", "spotify.com")
 
 
+VIDEO_LINK_SITES = ("drive.google.com", "dropbox.com", "disk.yandex", "yadi.sk")
+
+
 def is_audio_link(url: str) -> bool:
     return any(site in url.lower() for site in AUDIO_SITES)
+
+
+def is_video_link(url: str) -> bool:
+    u = url.lower()
+    return any(site in u for site in VIDEO_LINK_SITES) or u.split("?")[0].endswith((".mp4", ".mov", ".m4v", ".webm"))
+
+
+async def on_video_link(message: Message, url: str):
+    """Тяжёлое видео ссылкой: Telegram не даёт ботам скачивать файлы больше 20 МБ, а с Диска можно."""
+    if not db.is_paid(message.from_user.id):
+        await message.answer(f"Видео по ссылке — для тех, кто купил видео или Pro: /plans\n"
+                             f"Бесплатно можно прислать видео до {MAX_DOWNLOAD_MB} МБ прямо в чат.")
+        return
+    old = sessions.get(message.from_user.id)
+    if old and old.busy:
+        await message.answer("Подожди, я ещё монтирую прошлое видео 🙂")
+        return
+    status = await message.answer("⬇️ Скачиваю видео по ссылке...")
+    workdir = new_workdir()
+    try:
+        await asyncio.to_thread(website.check_public, url)
+        await asyncio.to_thread(editor.download_video_link, url, workdir / "input.mp4", plans.LINK_MAX_MB)
+        duration = await asyncio.to_thread(editor.get_duration, workdir / "input.mp4")
+    except Exception as e:
+        log.warning("Видео по ссылке не скачалось: %s", e)
+        shutil.rmtree(workdir, ignore_errors=True)
+        await status.edit_text("😔 Не получилось скачать видео по ссылке. Проверь, что доступ открыт всем, у кого есть ссылка.\n"
+                               f"Причина: {str(e)[:200]}")
+        return
+    await status.delete()
+    await accept_video(message, "", duration, workdir)
 
 
 async def set_custom_music(message: Message, s: Session, path: Path):
@@ -1407,6 +1449,10 @@ async def on_audio(message: Message):
 @dp.message(F.text & ~F.text.startswith("/"))
 async def on_text(message: Message):
     s = sessions.get(message.from_user.id)
+    url = URL_RE.search(message.text)
+    if url and is_video_link(url.group(0)) and not (s and s.awaiting_music):
+        await on_video_link(message, url.group(0))
+        return
     if not s:
         await message.answer("Отправь мне видео, и я его смонтирую 🎬\nПодробнее: /start", reply_markup=MENU)
         return
@@ -1739,7 +1785,8 @@ async def handle_job(s: Session):
         await set_status("📤 Отправляю...")
         caption = "\n".join(["Готово ✅", *notes, "", "Хочешь что-то поменять? Просто напиши, например: «субтитры больше»"])
         msg = await bot.send_video(s.chat_id, FSInputFile(result), caption=caption[:1000],
-                                   supports_streaming=True, reply_markup=result_keyboard())
+                                   supports_streaming=True, reply_markup=result_keyboard(),
+                                   request_timeout=900)  # по умолчанию 60 сек: большой ролик не успевал загрузиться
     except Exception as e:
         log.exception("Ошибка обработки видео")
         db.finish_video(s.video_id, str(e)[:2000])

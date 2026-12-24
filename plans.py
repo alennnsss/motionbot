@@ -8,6 +8,7 @@ REF_CREDITS = 1       # разовых видео за друга, которы�
 
 PRO_DAILY = 30        # видео в день на Pro
 PRO_MAX_SEC = 300     # 5 минут
+LINK_MAX_MB = 1000    # видео по ссылке (Диск, Dropbox) для купивших: в обход лимита Telegram в 20 МБ
 
 PRODUCTS = {
     "one": {
