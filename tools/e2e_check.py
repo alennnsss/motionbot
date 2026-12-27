@@ -22,8 +22,9 @@ with tempfile.TemporaryDirectory() as tmp:
         editor.run([FFMPEG, "-y", "-f", "lavfi", "-i", f"color=c={c}:s=1080x1350", "-frames:v", "1", str(photos[-1])])
     o = editor.EditOptions(photos=True, photo_mode="mix", photo_files=[[str(p), ""] for p in photos],
                            ai_plan=False, term_images=False, language="ru",  # как в задачах на сервере:
-                           cut_silence=True, subtitles=True, sub_anim="focus", sub_keywords=True,
-                           sub_emotions=True, music=True, sfx=True, audio_clean=True, cta=True)
+                           cut_silence=True, subtitles=True, sub_anim="clean", sub_keywords=True,
+                           sub_emotions=True, music=True, sfx=True, audio_clean=True, aspect="9:16", hook=True, hook_text="Проверка заголовка", hook_style="behind",
+                           cta=True, cta_text="Пиши Маше в директ", cta_style="follow")
     steps = []
     t0 = time.time()
     out, notes = editor.process(src, T, o, lambda s: steps.append((round(time.time() - t0, 1), s)))
@@ -35,6 +36,15 @@ with tempfile.TemporaryDirectory() as tmp:
     vol = editor.run([FFMPEG, "-i", str(out), "-af", "volumedetect", "-vn", "-f", "null", "-"]).stderr
     mean = float(vol.split("mean_volume:")[1].split("dB")[0])
     assert mean > -35, f"звук слишком тихий или пропал: {mean} dB"
+    assert abs(dur - src_dur) < src_dur * 0.5 + editor.titles.OUTRO_SEC and any("Финальный слайд" in n for n in notes), notes
+    # правка слова: тот же исходник, распознавание и маска берутся готовыми
+    t1 = time.time()
+    o.replacements.append(("Маше", "Магжану"))
+    o.asked_fixes = [["Маше", "Магжану"], ["Небывальщина", "Х"]]
+    out, again = editor.process(src, T, o)
+    assert any("Небывальщина" in n for n in again) and not any("Маше" in n for n in again), again
+    assert len(list(T.glob("outro_*.mp4"))) == 2 and len(list(T.glob("words_*.json"))) == 1 and o.hook_style == "behind"
+    print(f"правка слова: {time.time() - t1:.0f} сек")
     mb = lambda ru: ru.ru_maxrss / (1 << 20 if sys.platform == "darwin" else 1 << 10)
     print(f"ok: {took:.0f} сек на {src_dur:.0f}-сек ролик, итог {dur:.1f} сек")
     print(f"пик памяти: бот {mb(resource.getrusage(resource.RUSAGE_SELF)):.0f} МБ, "

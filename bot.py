@@ -31,6 +31,7 @@ import plans
 import scratch
 import styles
 import subs
+import titles
 import website
 from config import ADMIN_HOST, ADMIN_IDS, ADMIN_PASSWORD, ADMIN_PORT, BOT_TOKEN, DICTIONARY_FILE, PREVIEWS_DIR, LOCAL_API_URL, MAX_DOWNLOAD_MB, MAX_UPLOAD_MB, WORK_DIR, WORKERS
 
@@ -80,6 +81,10 @@ class Session:
     video_id: int = 0
     script: dict = field(default_factory=dict)  # сценарий видео с нуля (scratch.clean); пусто = клиент прислал своё видео
     brief: str = ""  # описание, по которому написан сценарий
+    sources: list = field(default_factory=list)  # все видео ролика по порядку: file_id или ссылка; из них соберём исходник заново
+    files: dict = field(default_factory=dict)  # присланное к ролику: путь → file_id или ссылка
+    pending: list = field(default_factory=list)  # правки, присланные во время монтажа
+    rerun: bool = False  # настройки изменились во время монтажа: после него смонтировать ещё раз
 
     def stop_waiting(self):
         """Выходим из всех вопросов на главный экран."""
@@ -89,6 +94,79 @@ class Session:
 
 sessions: dict[int, Session] = {}
 queue: asyncio.Queue[Session] = asyncio.Queue()
+SAVED = ("chat_id", "file_id", "duration", "script", "brief", "sources", "files", "has_result")
+
+
+def save_session(s: Session):
+    """Запоминаем ролик в базе: после перезапуска или чистки диска правка скачает исходник заново сама."""
+    data = {k: getattr(s, k) for k in SAVED} | {"workdir": str(s.workdir), "options": asdict(s.options)}
+    db.save_session(s.user_id, json.dumps(data, ensure_ascii=False))
+
+
+def current(user_id: int) -> Session | None:
+    """Ролик, с которым человек работает: из памяти, а если бот перезапускался — из базы."""
+    if user_id in sessions:
+        return sessions[user_id]
+    try:
+        data = json.loads(db.load_session(user_id) or "null")
+        if not data:
+            return None
+        options = editor.EditOptions()
+        for k, v in data["options"].items():  # настройки могли измениться с обновлением бота: чужие пропускаем
+            kinds = {type(v), type(getattr(options, k, None))}
+            if len(kinds) == 1 or kinds == {int, float}:
+                setattr(options, k, v)
+        options.replacements = [tuple(r) for r in options.replacements]
+        s = Session(user_id=user_id, options=options, workdir=Path(data["workdir"]), extra=data["sources"][1:],
+                    **{k: data[k] for k in SAVED})
+        s.workdir.mkdir(parents=True, exist_ok=True)
+    except Exception as e:
+        log.warning("Ролик user=%s не восстановился: %s", user_id, e)
+        return None
+    sessions[user_id] = s
+    return s
+
+
+async def fetch(source: str, dst: Path):
+    """Файл по file_id или ссылке. Сначала во временный: оборванная загрузка не должна сойти за готовую при повторе."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    part = dst.with_suffix(".part")
+    if not source.startswith("http"):
+        await bot.download(source, destination=part)
+        part.rename(dst)
+        return
+    await asyncio.to_thread(website.check_public, source)
+    await asyncio.to_thread(editor.download_video_link, source, part, plans.LINK_MAX_MB)
+    part.rename(dst)
+
+
+async def restore_files(s: Session):
+    """Фото, музыка, логотип и примеры, которых нет на диске: скачиваем заново, найденные в интернете ищем ещё раз."""
+    for path, source in s.files.items():
+        path = Path(path)
+        if path.exists():
+            continue
+        try:
+            if path.name.startswith("custom_music") and source.startswith("http"):
+                found = await asyncio.to_thread(editor.download_audio_link, source, s.workdir)
+                s.options.custom_music = str(found)
+            elif path.suffix == ".jpg":
+                raw = path.with_suffix(".raw")
+                await fetch(source, raw)
+                await asyncio.to_thread(photos.to_jpg, raw, path)
+                raw.unlink(missing_ok=True)
+            else:
+                await fetch(source, path)
+        except Exception as e:
+            log.warning("Файл %s не восстановился: %s", path.name, e)
+    lost = [f for f in s.options.photo_files if not Path(f[0]).exists()]
+    if lost and s.options.photo_source == "auto":  # их подбирал ИИ по речи — подберёт снова
+        s.options.photo_files = [f for f in s.options.photo_files if f not in lost]
+        return
+    for i, f in enumerate(lost):  # shortcut: фото с сайта клиента без подписи не вернутся; вернём, если хранить их адреса
+        if f[1]:
+            found = await asyncio.to_thread(photos.search_photos, f[1], 1, s.workdir / "photos", 200 + i, editor.photo_pick(f[1]))
+            f[0] = str(found[0]) if found else f[0]
 
 
 # ---------- Опрос: вопросы, которые задаём после включения опции ----------
@@ -131,6 +209,13 @@ def subtitle_details() -> list:
          [("1 слово (динамично)", 1), ("2–3 слова", 3), ("До 4 слов (спокойно)", 4)]),
     ]
 
+
+
+def title_answers(kind: dict) -> list:
+    return ([("🤖 Выбери сам", "auto")] + [(f"{i}. {title}", key) for i, (key, (title, _)) in enumerate(kind.items(), 1)]
+            + [("🖼 Как на моём фото", "custom")])
+
+
 def questions_for(option: str) -> list:
     """Список вопросов: (поле настроек, текст вопроса, [(подпись кнопки, значение), ...])"""
     if option == "subtitles":
@@ -149,15 +234,15 @@ def questions_for(option: str) -> list:
     if option == "term_images":
         return [PHOTO_STYLE_Q]
     if option == "hook":
-        return [("hook_text", "🪝 Заголовок на первые 2 секунды цепляет зрителя, чтобы он не пролистал. Какой поставить?",
+        return [("hook_text", "🪝 Заголовок в первые секунды цепляет зрителя, чтобы он не пролистал. Какой поставить?",
                  [("🤖 Придумай сам", ""), ("✍️ Напишу свой", "custom")]),
-                ("intro_ref", "🎬 Как показать заголовок?",
-                 [("🏷 Плашкой поверх видео", ""), ("🖼 Слайдом как на моём фото", "custom")])]
+                ("hook_style", "🎬 Как показать заголовок? Все варианты на видео. Для вариантов с фото найду картинку сам или возьму твою.",
+                 title_answers(titles.INTROS), PREVIEWS_DIR / "intros.mp4")]
     if option == "cta":
         return [
             ("cta_text", "🎬 Что написать на финальном слайде?\n\nЛоготип: пришли картинку с подписью «лого» — поставлю над текстом.",
              [("🤖 Придумай по ролику", "")] + [(t, t) for t in CTA_TEXTS] + [("✍️ Свой текст", "custom")]),
-            ("cta_ref", "🖼 Как оформить слайд?", [("🎨 Текст на цветном фоне", ""), ("🖼 Как на моём фото", "custom")]),
+            ("cta_style", "🏁 Как показать финал? Все варианты на видео.", title_answers(titles.OUTROS), PREVIEWS_DIR / "outros.mp4"),
             ("cta_bg", "🎨 Цвет фона слайда?",
              [("⚫ Чёрный", "black"), ("⚪ Белый", "white"), ("🟡 Жёлтый", "yellow"), ("🔵 Синий", "blue"),
               ("🟣 Фиолетовый", "purple"), ("🔴 Красный", "red")]),
@@ -337,6 +422,9 @@ def result_keyboard() -> InlineKeyboardMarkup:
          b(text="⚙️ Настройки", callback_data="settings")],
         [b(text="📝 Описание и хэштеги", callback_data="caption")],
     ])
+
+
+RETRY = InlineKeyboardMarkup(inline_keyboard=[[b(text="🔁 Попробовать ещё раз", callback_data="retry", style="primary")]])
 
 
 def preview_for(s: Session) -> Path | None:
@@ -836,6 +924,7 @@ async def on_brief(message: Message):
         return
     if old:
         shutil.rmtree(old.workdir, ignore_errors=True)
+    db.drop_session(message.from_user.id)  # новый ролик: правки дальше относятся к нему
     drop_old_sessions()
     s = sessions[user_id] = Session(user_id=user_id, chat_id=message.chat.id, file_id="", duration=scratch.seconds(script),
                                     workdir=new_workdir(), options=scratch.options(script), script=script, brief=message.text)
@@ -871,15 +960,8 @@ def new_workdir() -> Path:
     return path
 
 
-async def download_video(file_id: str, dst: Path):
-    """Сначала во временный файл: оборванная загрузка не должна сойти за готовое видео при повторе."""
-    part = dst.with_suffix(".part")
-    await bot.download(file_id, destination=part)
-    part.rename(dst)
-
-
 def drop_old_sessions(hours: int = 24):
-    """Папки роликов, к которым сутки не возвращались: иначе диск сервера со временем заполнится."""
+    """Папки роликов, к которым сутки не возвращались: иначе диск сервера заполнится. Правка скачает исходник заново."""
     for user_id, s in list(sessions.items()):
         if not s.busy and s.workdir.exists() and time.time() - s.workdir.stat().st_mtime > hours * 3600:
             shutil.rmtree(s.workdir, ignore_errors=True)
@@ -905,6 +987,7 @@ async def on_video(message: Message):
         folder.mkdir(exist_ok=True)
         path = folder / f"{uuid.uuid4().hex[:8]}.mp4"
         await bot.download(media.file_id, destination=path)
+        old.files[str(path)] = media.file_id
         old.options.photo_files.append([str(path), (message.caption or "").strip()])
         old.options.photos = True
         try:
@@ -922,7 +1005,7 @@ async def on_video(message: Message):
     if not duration:  # видео файлом: Telegram не сообщает длину, без неё лимит тарифа не проверить
         workdir = new_workdir()
         try:
-            await download_video(media.file_id, workdir / "input.mp4")
+            await fetch(media.file_id, workdir / "input.mp4")
             duration = await asyncio.to_thread(editor.get_duration, workdir / "input.mp4")
         except Exception as e:
             log.warning("Видео не открылось: %s", e)
@@ -953,6 +1036,7 @@ async def accept_video(message: Message, file_id: str, duration: float, workdir:
             (workdir / "input.mp4").rename(old.workdir / f"clip{n}.mp4")
             shutil.rmtree(workdir, ignore_errors=True)
         old.extra.append(file_id)
+        old.sources.append(file_id)
         old.duration = total
         await send_screen(old, f"🔗 Видео №{n + 1} добавлено — склею все {n + 1} по порядку ({total:.0f} сек). "
                                "Начать заново — «✖️ Отмена».\n\n")
@@ -973,16 +1057,17 @@ async def accept_video(message: Message, file_id: str, duration: float, workdir:
         return
     if old:
         shutil.rmtree(old.workdir, ignore_errors=True)
+    db.drop_session(message.from_user.id)  # новый ролик: правки дальше относятся к нему
     drop_old_sessions()
 
     s = Session(user_id=message.from_user.id, chat_id=message.chat.id, file_id=file_id,
-                duration=duration, workdir=workdir or new_workdir())
+                duration=duration, workdir=workdir or new_workdir(), sources=[file_id])
     sessions[s.user_id] = s
     await send_screen(s)
 
 
 def get_session(call: CallbackQuery) -> Session | None:
-    return sessions.get(call.from_user.id)
+    return current(call.from_user.id)
 
 
 @dp.callback_query(F.data.startswith(("opt:", "cycle:")))
@@ -1037,10 +1122,12 @@ async def on_answer(call: CallbackQuery):
         value = answers[int(choice)][1]
         if value == "custom" and field_name in ("hook_text", "cta_text"):
             s.awaiting_text = "hook" if field_name == "hook_text" else "cta"
-        elif value == "custom" and field_name in ("intro_ref", "cta_ref"):
-            s.awaiting_ref = field_name.removesuffix("_ref")
+        elif value == "custom" and field_name in ("hook_style", "cta_style"):
+            s.awaiting_ref = "intro" if field_name == "hook_style" else "cta"
         else:
             setattr(s.options, field_name, value)
+            if field_name in ("hook_style", "cta_style"):  # выбрал готовый вариант — прошлый пример больше не нужен
+                setattr(s.options, "intro_ref" if field_name == "hook_style" else "cta_ref", "")
         if field_name == "music_track" and value == "custom":
             s.awaiting_music = True
         if field_name == "sub_color" and value == "custom":
@@ -1066,6 +1153,11 @@ async def on_photos_done(call: CallbackQuery):
     s.awaiting_photos = ""
     if call.data == "photos_cancel" and not s.options.photo_files:
         s.options.photos = False
+    if call.data == "photos_done" and s.has_result and not s.quiz:
+        await call.answer()
+        await bot.send_message(s.chat_id, "🖼 Перемонтирую с фото...")
+        await start_job(s)
+        return
     await show(call, s)
     await call.answer()
 
@@ -1208,6 +1300,10 @@ async def on_pick_sfx(call: CallbackQuery):
     if s.quiz and s.quiz[0][0] == "sfx_track":
         s.quiz.pop(0)
     await call.answer("Выбрано ✅")
+    if s.has_result and not s.quiz:
+        await bot.send_message(s.chat_id, f"💨 Ставлю «{sounds[i].stem}», перемонтирую...")
+        await start_job(s)
+        return
     await send_screen(s, prefix=f"💨 Выбран звук: {sounds[i].stem}\n\n")
 
 
@@ -1226,14 +1322,19 @@ async def on_music_back(call: CallbackQuery):
 
 @dp.callback_query(F.data == "cancel")
 async def on_cancel(call: CallbackQuery):
-    s = get_session(call)
+    s = sessions.get(call.from_user.id)
     if s and s.busy:
         await call.answer("Уже монтирую, отменить не получится 🙂", show_alert=True)
         return
     sessions.pop(call.from_user.id, None)
+    db.drop_session(call.from_user.id)
     if s:
         shutil.rmtree(s.workdir, ignore_errors=True)
-    await call.message.edit_text("Отменено. Можешь отправить другое видео.")
+    await call.answer()
+    try:
+        await call.message.edit_text("Отменено. Можешь отправить другое видео.")
+    except TelegramBadRequest:  # у вопроса с картинкой нет текста, который можно заменить
+        await call.message.answer("Отменено. Можешь отправить другое видео.")
 
 
 @dp.callback_query(F.data.in_({"go", "auto", "again"}))
@@ -1262,16 +1363,27 @@ async def on_go(call: CallbackQuery):
     await start_job(s)
 
 
+@dp.callback_query(F.data == "retry")
+async def on_retry(call: CallbackQuery):
+    s = get_session(call)
+    if not s:
+        await call.answer("Этот ролик уже удалён, отправь видео заново", show_alert=True)
+        return
+    await call.answer("Уже монтирую 🙂" if s.busy else None)
+    if not s.busy:
+        await start_job(s)
+
+
 # это относится к одному ролику, в следующий не переносим
 ONE_VIDEO = {"auto", "trim_start", "trim_end", "hook_text", "intro_ref", "cta_ref", "logo_file", "photo_files", "custom_music",
-             "replacements", "hotwords"}
+             "replacements", "asked_fixes", "hotwords"}
 
 
 def repeat_style(s: Session):
     """«Как в прошлом ролике»: те же настройки, кроме текстов и файлов прошлого видео."""
     for k, v in db.last_options(s.user_id).items():
-        if k == "sub_anim" and v not in subs.ANIMATIONS:  # ролик сделан до смены стилей субтитров
-            continue
+        if k == "sub_anim" and v not in subs.ANIMATIONS or k == "sub_font" and v not in styles.FONT_NAMES:
+            continue  # ролик сделан до смены стилей субтитров
         if k not in ONE_VIDEO and type(v) is type(getattr(s.options, k, None)):
             setattr(s.options, k, v)
     if s.options.photo_source != "auto" and not s.options.photo_files:
@@ -1284,7 +1396,8 @@ async def start_job(s: Session):
     """Ставит видео в очередь. Первый монтаж списывает попытку, правки бесплатные.
     От проверки busy до busy = True нет await: двойное нажатие не спишет две попытки."""
     if s.busy:
-        await bot.send_message(s.chat_id, "Подожди, я ещё монтирую 🙂 Правку можно прислать после.")
+        s.rerun = True
+        await bot.send_message(s.chat_id, "👌 Учту: сделаю это сразу после текущего монтажа.")
         return
     if not s.has_result:
         ok, reason, charge = db.check_scratch(s.user_id) if s.script else db.check_quota(s.user_id, s.duration)
@@ -1300,6 +1413,7 @@ async def start_job(s: Session):
     s.video_id = db.add_video(s.user_id, s.duration, json.dumps(asdict(s.options), ensure_ascii=False), s.has_result,
                               s.chat_id, s.charge if not s.has_result else "")
     s.busy = True
+    save_session(s)
     await queue.put(s)
     await bot.send_message(s.chat_id, f"⏳ Видео в очереди (место: {queue.qsize()}). Пришлю, когда будет готово.",
                            reply_markup=MENU)
@@ -1360,6 +1474,8 @@ async def on_caption(call: CallbackQuery):
         return
     await call.answer("Пишу описание...")
     try:
+        if not (s.workdir / "input.mp4").exists():  # бот перезапускался: исходник скачиваем заново
+            await prepare_source(s, lambda text: None)
         caption = await asyncio.to_thread(make_caption, s)
     except Exception as e:
         log.exception("Описание не получилось")
@@ -1411,10 +1527,11 @@ async def on_video_link(message: Message, url: str):
                                f"Причина: {str(e)[:200]}")
         return
     await status.delete()
-    await accept_video(message, "", duration, workdir)
+    await accept_video(message, url, duration, workdir)
 
 
-async def set_custom_music(message: Message, s: Session, path: Path):
+async def set_custom_music(message: Message, s: Session, path: Path, source: str):
+    s.files = {k: v for k, v in s.files.items() if not Path(k).name.startswith("custom_music")} | {str(path): source}
     s.options.music, s.options.music_track, s.options.custom_music = True, "custom", str(path)
     s.awaiting_music = False
     if s.has_result and not s.quiz:
@@ -1427,7 +1544,7 @@ async def set_custom_music(message: Message, s: Session, path: Path):
 
 @dp.message(F.audio | F.voice | (F.document & F.document.mime_type.startswith("audio/")))
 async def on_audio(message: Message):
-    s = sessions.get(message.from_user.id)
+    s = current(message.from_user.id)
     if not s:
         await message.answer("Сначала отправь видео, потом звук для него.")
         return
@@ -1443,12 +1560,12 @@ async def on_audio(message: Message):
     ext = Path(getattr(media, "file_name", None) or "a.ogg").suffix or ".ogg"
     path = s.workdir / f"custom_music{ext}"
     await bot.download(media.file_id, destination=path)
-    await set_custom_music(message, s, path)
+    await set_custom_music(message, s, path, media.file_id)
 
 
 @dp.message(F.text & ~F.text.startswith("/"))
 async def on_text(message: Message):
-    s = sessions.get(message.from_user.id)
+    s = current(message.from_user.id)
     url = URL_RE.search(message.text)
     if url and is_video_link(url.group(0)) and not (s and s.awaiting_music):
         await on_video_link(message, url.group(0))
@@ -1461,10 +1578,12 @@ async def on_text(message: Message):
         await message.answer("Жду картинку-пример. Если передумал, нажми «Без примера».")
         return
 
+    if s.busy and not s.awaiting_music and not url:  # правку не теряем: применим, как только закончим текущий монтаж
+        s.pending.append(message.text)
+        await message.answer("👌 Записал. Закончу текущий монтаж и сразу сделаю эту правку, видео присылать не нужно.")
+        return
+
     if s.script and not s.has_result:  # до монтажа любой текст — правка сценария
-        if s.busy:
-            await message.answer("Подожди, я ещё монтирую 🙂 Правки можно написать после.")
-            return
         await rewrite_script(message, s)
         return
 
@@ -1503,7 +1622,7 @@ async def on_text(message: Message):
                                    f"Причина: {str(e)[:200]}")
             return
         await status.delete()
-        await set_custom_music(message, s, path)
+        await set_custom_music(message, s, path, url.group(0))
         return
 
     if s.awaiting_color:
@@ -1521,42 +1640,51 @@ async def on_text(message: Message):
         if s.busy:
             await message.answer("Подожди, я ещё монтирую 🙂")
             return
-        await search_and_add_photos(message, s, m.group(1) if m else message.text)
+        await search_and_add_photos(s, m.group(1) if m else message.text)
         return
 
-    if s.busy:
-        await message.answer("Подожди, я ещё монтирую 🙂 Правки можно написать после.")
-        return
+    await apply_text(s, message.text)
 
+
+async def apply_text(s: Session, text: str):
+    """Правка готового ролика или описание будущего: меняет настройки и, если ролик уже был, сразу монтирует заново."""
+    say = lambda t, **kw: bot.send_message(s.chat_id, t, **kw)
     old_replacements = len(s.options.replacements)
     done, photo_queries, quiz = [], [], []
-    if ai.available():
-        status = await message.answer("🤖 Думаю над правкой..." if s.has_result else "🤖 Читаю задачу...")
+    fix = edits.word_fix(text) if s.has_result and "\n" not in text else None
+    if fix:  # замену слова понимаем и без ИИ: быстрее и ровно то, что написал клиент
+        done = edits.apply_edits(text, s.options)
+    elif ai.available():
+        status = await say("🤖 Думаю над правкой..." if s.has_result else "🤖 Читаю задачу...")
         try:
             if s.has_result:
-                done, photo_queries = await asyncio.to_thread(ai.parse_edits, message.text, s.options)
+                done, photo_queries = await asyncio.to_thread(ai.parse_edits, text, s.options)
             else:  # до монтажа текст — это промпт: ИИ ставит настройки и уточняет опросом
-                done, photo_queries, quiz = await asyncio.to_thread(ai.prompt_plan, message.text, s.options)
+                done, photo_queries, quiz = await asyncio.to_thread(ai.prompt_plan, text, s.options)
                 s.quiz = quiz + s.quiz
         except Exception as e:
             log.warning("ИИ не разобрал текст: %s", e)
-        await status.delete()
+        try:
+            await status.delete()
+        except Exception:
+            pass  # статус мог удалить сам человек, правка от этого пропадать не должна
     if not done and not photo_queries and not quiz:
-        done = edits.apply_edits(message.text, s.options)  # запасной вариант: правила
-    for old, new in s.options.replacements[old_replacements:]:
+        done = edits.apply_edits(text, s.options)  # запасной вариант: правила
+    s.options.asked_fixes = [list(r) for r in s.options.replacements[old_replacements:]]
+    for old, new in s.options.asked_fixes:
         db.add_words(s.user_id, [new])  # «замени Маша на Магжан» — запоминаем Магжан для распознавания
         db.add_fix(s.user_id, old, new)  # и само исправление: в следующих видео сделаем его сразу
     if photo_queries:
-        await search_and_add_photos(message, s, ", ".join(photo_queries))
+        await search_and_add_photos(s, ", ".join(photo_queries))
         return
     if not done and not quiz:
-        await message.answer("Не понял правку 🤔\n\n" + edits.HELP)
+        await say("Не понял правку 🤔\n\n" + edits.HELP)
         return
-    if not s.has_result:
+    if not s.has_result and not s.busy:  # busy: пока ИИ думал, человек уже нажал «Начать монтаж»
         # промпт или правки до первого монтажа — обновляем настройки и задаём вопросы опроса
         await send_screen(s, prefix=("Понял: " + ", ".join(done) + "\n\n") if done else "")
         return
-    await message.answer("Понял: " + ", ".join(done) + ". Перемонтирую...")
+    await say("Понял: " + ", ".join(done) + ". Перемонтирую, видео присылать заново не нужно...")
     await start_job(s)
 
 
@@ -1611,9 +1739,9 @@ async def study_site(message: Message, s: Session, url: str):
 
 # ---------- Фото ----------
 
-async def search_and_add_photos(message: Message, s: Session, text: str):
+async def search_and_add_photos(s: Session, text: str):
     queries = [q.strip() for q in re.split(r"[,\n]+", text) if q.strip()][:8]
-    status = await message.answer("🔎 Ищу фото...")
+    status = await bot.send_message(s.chat_id, "🔎 Ищу фото...")
     per_query = 2 if len(queries) == 1 else 1
     found = 0
     for q in queries:
@@ -1628,7 +1756,7 @@ async def search_and_add_photos(message: Message, s: Session, text: str):
     s.options.photos = True
     s.awaiting_photos = ""
     if s.has_result:
-        await message.answer("Перемонтирую с фото...")
+        await bot.send_message(s.chat_id, "Перемонтирую с фото...")
         await start_job(s)
         return
     await send_screen(s)
@@ -1636,7 +1764,7 @@ async def search_and_add_photos(message: Message, s: Session, text: str):
 
 @dp.message(F.photo | (F.document & F.document.mime_type.startswith("image/")))
 async def on_photo(message: Message):
-    s = sessions.get(message.from_user.id)
+    s = current(message.from_user.id)
     if not s:
         await message.answer("Сначала отправь видео, потом фото для него.")
         return
@@ -1644,7 +1772,7 @@ async def on_photo(message: Message):
         await message.answer("Подожди, я ещё монтирую 🙂 Фото можно прислать после.")
         return
     folder = s.workdir / "photos"
-    folder.mkdir(exist_ok=True)
+    folder.mkdir(parents=True, exist_ok=True)
     name = uuid.uuid4().hex[:8]  # несколько фото альбомом приходят одновременно, имена не должны совпасть
     raw, path = folder / f"upload_{name}", folder / f"{name}.jpg"
     file_id = message.photo[-1].file_id if message.photo else message.document.file_id
@@ -1657,6 +1785,7 @@ async def on_photo(message: Message):
         return
     finally:
         raw.unlink(missing_ok=True)
+    s.files[str(path)] = file_id
     caption = (message.caption or "").strip()
     ref = s.awaiting_ref or {"начало": "intro", "начальный слайд": "intro", "финал": "cta", "финальный слайд": "cta",
                              "конец": "cta"}.get(caption.lower())
@@ -1664,7 +1793,7 @@ async def on_photo(message: Message):
         setattr(s.options, f"{ref}_ref", str(path))
         setattr(s.options, "hook" if ref == "intro" else "cta", True)
         s.awaiting_ref = ""
-        s.quiz = [q for q in s.quiz if not (ref == "cta" and q[0] == "cta_bg")]  # фон возьмём с примера
+        s.quiz = [q for q in s.quiz if q[0] not in (("hook_style",) if ref == "intro" else ("cta_style", "cta_bg"))]  # всё возьмём с примера
         if s.has_result and not s.quiz:
             await message.answer("✅ Сделаю слайд по этому примеру, перемонтирую...")
             await start_job(s)
@@ -1672,8 +1801,12 @@ async def on_photo(message: Message):
         await send_screen(s, prefix=f"✅ Сделаю в стиле этой картинки оформление {REF_NAMES[ref]} слайда.\n\n")
         return
     if caption.lower() in ("лого", "логотип", "logo"):
-        s.options.logo_file = str(path)
-        await message.answer("✅ Логотип сохранил, он будет на финальном слайде. Включи «Финальный слайд», если он выключен.")
+        s.options.logo_file, s.options.cta = str(path), True
+        if s.has_result and not s.quiz:
+            await message.answer("✅ Ставлю логотип на финальный слайд, перемонтирую...")
+            await start_job(s)
+        else:
+            await message.answer("✅ Логотип сохранил, он будет на финальном слайде.")
         return
     s.options.photo_files.append([str(path), caption])
     s.options.photos = True
@@ -1737,6 +1870,35 @@ async def thank_referrer(user_id: int):
         log.warning("Не сообщил user=%s о награде: %s", ref_by, e)
 
 
+async def prepare_source(s: Session, on_step, set_status=None):
+    """workdir/input.mp4 и файлы к ролику: скачать, склеить или собрать по сценарию. Готовое не трогает."""
+    src = s.workdir / "input.mp4"
+    s.workdir.mkdir(parents=True, exist_ok=True)
+    await restore_files(s)
+    if src.exists():
+        return
+    if s.script:
+        o = s.options  # фото клиента, которые ушли в сцены, после восстановления возвращаем в сборку
+        known = {f[0] for f in o.photo_files} | {o.logo_file, o.intro_ref, o.cta_ref}
+        o.photo_files = [[p, ""] for p in s.files if p.endswith(".jpg") and p not in known and Path(p).exists()] + o.photo_files
+        await asyncio.to_thread(scratch.build, s.script, s.workdir, s.options, on_step)
+    elif s.extra:
+        parts = [s.workdir / f"clip{i}.mp4" for i in range(len(s.extra) + 1)]
+        for part, source in zip(parts, [s.file_id, *s.extra]):
+            if not part.exists():
+                await fetch(source, part)
+        if set_status:
+            await set_status(f"🔗 Склеиваю {len(parts)} видео...")
+        joined = s.workdir / "joined.mp4"  # не сразу в input.mp4: оборванная склейка не должна сойти за готовую
+        await asyncio.to_thread(editor.concat, parts, joined)
+        joined.rename(src)
+        for part in parts:
+            part.unlink()
+        s.extra = []  # всё уже в input.mp4; следующее присланное видео доклеится к нему как clip0
+    else:
+        await fetch(s.file_id, src)
+
+
 async def handle_job(s: Session):
     log.info("Задача: user=%s, опции=%s", s.user_id, s.options)
     loop = asyncio.get_running_loop()
@@ -1756,23 +1918,8 @@ async def handle_job(s: Session):
         status = await bot.send_message(s.chat_id, "✨ Собираю ролик..." if s.script else "⬇️ Скачиваю видео...")
         src = s.workdir / "input.mp4"
         t0 = time.monotonic()
-        if not src.exists():
-            if s.script:
-                await asyncio.to_thread(scratch.build, s.script, s.workdir, s.options, on_step)
-            elif s.extra:
-                parts = [s.workdir / f"clip{i}.mp4" for i in range(len(s.extra) + 1)]
-                for part, file_id in zip(parts, [s.file_id, *s.extra]):
-                    if not part.exists():
-                        await download_video(file_id, part)
-                await set_status(f"🔗 Склеиваю {len(parts)} видео...")
-                joined = s.workdir / "joined.mp4"  # не сразу в input.mp4: оборванная склейка не должна сойти за готовую
-                await asyncio.to_thread(editor.concat, parts, joined)
-                joined.rename(src)
-                for part in parts:
-                    part.unlink()
-                s.extra = []  # всё уже в input.mp4; следующее присланное видео доклеится к нему как clip0
-            else:
-                await download_video(s.file_id, src)
+        await prepare_source(s, on_step, set_status)
+        s.rerun = False
         result, notes = await asyncio.to_thread(editor.process, src, s.workdir, s.options, on_step)
         mb = lambda who: resource.getrusage(who).ru_maxrss // 1024  # на Linux в КБ
         log.info("Монтаж за %.0f сек; пик памяти с запуска: бот %d МБ, Whisper/ffmpeg %d МБ; ядер видно: %s",
@@ -1796,34 +1943,42 @@ async def handle_job(s: Session):
             if f.name != "input.mp4":
                 f.unlink(missing_ok=True)
         try:
-            await bot.send_message(s.chat_id, "😔 Не получилось обработать видео. Попытка не списана, "
-                                              f"попробуй ещё раз.\n\nПричина: {str(e)[:300]}")
+            await bot.send_message(s.chat_id, "😔 Не получилось обработать видео. Попытка не списана. Нажми кнопку, "
+                                              f"видео присылать заново не нужно.\n\nПричина: {str(e)[:300]}", reply_markup=RETRY)
         except Exception as e2:  # человек заблокировал бота
             log.warning("Не сообщил user=%s об ошибке: %s", s.user_id, e2)
         return
     finally:
         s.busy = False
+    s.options.asked_fixes = []
     # ролик уже у человека: сбой ниже не должен превращать его в «ошибку» и возвращать попытку
     s.has_result = True
     media = msg.video or msg.animation or msg.document  # ролик без звука Telegram возвращает как анимацию
     db.finish_video(s.video_id, file_id=media.file_id if media else None,
                     options=json.dumps(asdict(s.options), ensure_ascii=False))
+    save_session(s)
     try:
         await status.delete()
     except Exception:
         pass
     await thank_referrer(s.user_id)
+    if s.pending:  # правки, присланные во время монтажа, — одним новым монтажом
+        text, s.pending = "\n".join(s.pending), []
+        await apply_text(s, text)
+    if s.rerun and not s.busy:
+        await start_job(s)
 
 
 async def notify_interrupted():
     """Бот перезапустился посреди монтажа (обновление или нехватка памяти): видео уже не доделать — возвращаем
-    попытку и просим прислать заново, а не оставляем человека смотреть на «Монтирую...» вечно."""
+    попытку и предлагаем повторить кнопкой (исходник скачаем сами), а не оставляем человека смотреть на «Монтирую...» вечно."""
     for v in db.take_interrupted():
         db.refund(v["user_id"], v["charge"] or "")
+        saved = db.load_session(v["user_id"])
+        what = "Нажми кнопку, и я начну заново, видео присылать не нужно." if saved else "Пришли видео ещё раз, пожалуйста."
         try:
-            await bot.send_message(v["chat_id"] or v["user_id"], "😔 Монтаж прервался: бот перезапускался. "
-                                   "Попытка не списана — " + (f"нажми «{BTN_SCRATCH}» и опиши ролик ещё раз." if v["charge"] == "scratch"
-                                                             else "пришли видео ещё раз, пожалуйста."))
+            await bot.send_message(v["chat_id"] or v["user_id"], "😔 Монтаж прервался: бот перезапускался. Попытка не списана. " + what,
+                                   reply_markup=RETRY if saved else None)
         except Exception as e:
             log.warning("Не предупредил user=%s о прерванном монтаже: %s", v["user_id"], e)
 

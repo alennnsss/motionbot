@@ -1,7 +1,8 @@
 """Анимированные субтитры в формате ASS (их рисует ffmpeg через libass).
 
 Каждое слово — отдельное событие на своём месте (_place). Анимации — ANIMATIONS, готовые стили — PRESETS.
-Плюс ключевые слова цветом, хук-заголовок в начале ролика.
+Плюс ключевые слова цветом и крупные даты и цены. Заголовок и финальный слайд рисует titles.py.
+Движения взяты из открытых pycaps (MIT) и HyperFrames (Apache-2.0) и переписаны на теги ASS.
 """
 
 import re
@@ -13,27 +14,30 @@ from PIL import ImageFont
 import styles
 from config import FONTS_DIR
 
-SUB_SIZES = {"S": 11, "M": 14, "L": 18, "XL": 22}  # размер при высоте кадра 288, дальше масштабируем
-ANIMATIONS = ["focus", "reveal", "impact", "serif", "soft", "none"]
+SUB_SIZES = {"S": 12, "M": 16, "L": 18, "XL": 22}  # размер при высоте кадра 288, дальше масштабируем
 ANIMATION_NAMES = {  # подписи для кнопок и картинки-примера
-    "focus": "🎤 Подсветка по голосу", "reveal": "💬 Слово за словом", "impact": "🔥 Удар на слове",
-    "serif": "✒️ Журнальный акцент", "soft": "🤍 Мягкое появление", "none": "Без анимации",
+    "clean": "✨ Проявляется по голосу", "pop": "🔥 Слово выпрыгивает", "fill": "🎤 Заливка по голосу",
+    "slam": "💥 Одно огромное слово", "editorial": "✒️ Журнальный акцент", "weight": "🅱️ Жирнеет по голосу",
+    "rise": "⬆️ Выезжает из-под линии", "blur": "🌫 Из размытия", "none": "Без анимации",
 }
+ANIMATIONS = list(ANIMATION_NAMES)
+
+
+def _preset(font: str, hl: str, anim: str, size: str = "M", words: int = 4, style: str = "outline") -> dict:
+    return dict(sub_font=font, sub_color="white", sub_hl_color=hl, sub_size=size, sub_style=style, sub_anim=anim,
+                sub_words=words, sub_pos="bottom")
+
 
 # Готовые стили одной кнопкой: (название, настройки). Клиент не любит фон и ореол под буквами — их нет нигде.
 PRESETS = {
-    "focus": ("🎤 Подсветка", dict(sub_font="Montserrat Medium", sub_color="white", sub_hl_color="#6E8BFF", sub_size="M",
-                                  sub_style="outline", sub_anim="focus", sub_words=4, sub_pos="bottom")),
-    "reveal": ("💬 Слово за словом", dict(sub_font="Golos", sub_color="white", sub_hl_color="gold", sub_size="M",
-                                         sub_style="outline", sub_anim="reveal", sub_words=4, sub_pos="bottom")),
-    "impact": ("🔥 Ударный", dict(sub_font="Montserrat Black", sub_color="white", sub_hl_color="yellow", sub_size="L",
-                                 sub_style="caps", sub_anim="impact", sub_words=3, sub_pos="bottom")),
-    "serif": ("✒️ Журнальный", dict(sub_font="Montserrat Medium", sub_color="white", sub_hl_color="beige", sub_size="M",
-                                   sub_style="outline", sub_anim="serif", sub_words=4, sub_pos="bottom")),
-    "single": ("☝️ Одно слово", dict(sub_font="Oswald", sub_color="white", sub_hl_color="lime", sub_size="XL",
-                                    sub_style="caps", sub_anim="reveal", sub_words=1, sub_pos="bottom")),
-    "thin": ("🤍 Тонкий", dict(sub_font="Montserrat Light", sub_color="white", sub_hl_color="white", sub_size="M",
-                              sub_style="caps", sub_anim="soft", sub_words=2, sub_pos="bottom")),
+    "clean": ("✨ Чистый", _preset("Inter Tight", "#FFD24A", "clean")),
+    "pop": ("🔥 Хайп", _preset("Montserrat Black", "yellow", "pop", "L", 3, "caps")),
+    "fill": ("🎤 Караоке", _preset("Onest", "turquoise", "fill")),
+    "slam": ("💥 Одно слово", _preset("Roboto Condensed Black", "yellow", "slam", "XL", 1, "caps")),
+    "editorial": ("✒️ Журнальный", _preset("Inter Tight", "beige", "editorial")),
+    "weight": ("🅱️ Тонкий и жирный", _preset("Inter Tight Light", "white", "weight")),
+    "rise": ("⬆️ Подъём", _preset("Geologica", "gold", "rise", words=3)),
+    "blur": ("🌫 Кино", _preset("Montserrat Medium", "lilac", "blur", words=3)),
 }
 
 
@@ -81,7 +85,7 @@ def build_lines(words: list, opt, start: float, end: float) -> list[list]:
     words = [w for w in words if start - 0.05 <= w[0] < end]
     n = max(1, min(opt.sub_words, MAX_WORDS))
     max_chars = MAX_CHARS.get(opt.sub_size, 22) * (0.85 if opt.sub_style == "caps" else 1)  # капс шире
-    if opt.sub_anim == "serif":  # главное слово стоит отдельной строкой — лимит на всю группу мягче
+    if opt.sub_anim == "editorial":  # главное слово стоит отдельной строкой — лимит на всю группу мягче
         max_chars *= 1.5
     lines, chunk = [], []
     for w in words:
@@ -148,28 +152,12 @@ def _wrap(text: str, font_name: str, size: float, avail: float) -> list[str]:
     return lines
 
 
-def plate(t0: float, t1: float, text: str, font_name: str, size: float, box_col: str, text_col: str,
-          W: int, top: float, layer: int) -> list[tuple]:
-    """Одна сплошная скруглённая плашка под весь текст (а не рваная полоса под каждой строкой) + текст на ней.
-    Ширину считаем сами, поэтому плашка ровно по тексту и никогда не шире кадра."""
-    avail = W * 0.82
-    size = fit_size(text.split(), font_name, size, avail, headroom=1.0)
-    pad_x, pad_y = size * 0.5, size * 0.28
-    lines = _wrap(text, font_name, size, avail)
-    bw = max(text_width(ln, font_name, size) for ln in lines) + 2 * pad_x
-    bh = size * len(lines) + 2 * pad_y
-    r = min(size * 0.35, bh / 2)
-    x = (W - bw) / 2
-    path = (f"m {r:.0f} 0 l {bw - r:.0f} 0 b {bw:.0f} 0 {bw:.0f} 0 {bw:.0f} {r:.0f} l {bw:.0f} {bh - r:.0f} "
-            f"b {bw:.0f} {bh:.0f} {bw:.0f} {bh:.0f} {bw - r:.0f} {bh:.0f} l {r:.0f} {bh:.0f} "
-            f"b 0 {bh:.0f} 0 {bh:.0f} 0 {bh - r:.0f} l 0 {r:.0f} b 0 0 0 0 {r:.0f} 0")
-    rise = size * 0.4  # плашка выезжает чуть снизу и проявляется
-    anim = "\\fad(150,150)"
-    box = (f"{{\\an7\\move({x:.0f},{top + rise:.0f},{x:.0f},{top:.0f},0,200)\\bord0\\shad0\\c{box_col}{anim}\\p1}}"
-           f"{path}")
-    label = (f"{{\\an8\\move({W / 2:.0f},{top + pad_y + rise:.0f},{W / 2:.0f},{top + pad_y:.0f},0,200)"
-             f"\\fs{size:.0f}\\bord0\\shad0\\c{text_col}{anim}}}" + "\\N".join(_clean(ln) for ln in lines))
-    return [(t0, t1, "Plate", box, layer), (t0, t1, "Plate", label, layer + 1)]
+def fix_text(text: str, replacements: list, tail: str = "") -> str:
+    """Те же исправления слов для заголовка, финального слайда и карточек. Только целые слова: «он» не портит «они».
+    tail — какое окончание можно оставить: «Магжон» → «Магжан» исправит и «Магжоном»."""
+    for old, new in replacements:
+        text = re.sub(rf"(?<!\w){re.escape(old.strip())}({tail})(?!\w)", lambda m: new + m.group(1), text, flags=re.IGNORECASE)
+    return text
 
 
 def apply_word_fixes(lines: list[list], replacements: list):
@@ -180,10 +168,13 @@ def apply_word_fixes(lines: list[list], replacements: list):
     for old, new in replacements:
         want = [norm(t) for t in old.split()]
         if len(want) < 2:
-            pattern = re.compile(re.escape(old), re.IGNORECASE)
-            for line in lines:
-                for w in line:
-                    w[2] = pattern.sub(new, w[2])
+            before = [w[2] for line in lines for w in line]
+            for tail in ("", r"\w{1,3}") if len(old) >= 4 else ("",):  # точного слова нет — ищем его с окончанием
+                for line in lines:
+                    for w in line:
+                        w[2] = fix_text(w[2], [(old, new)], tail)
+                if [w[2] for line in lines for w in line] != before:
+                    break
             continue
         flat, i, n = [w for line in lines for w in line], 0, len(want)
         while i + n <= len(flat):
@@ -203,14 +194,14 @@ def apply_word_fixes(lines: list[list], replacements: list):
 
 
 def _place(words: list[str], rows: list[list[int]], fonts: list[str], sizes: list[float], spacing: float, W: int,
-           top: float) -> list[tuple[float, float]]:
-    """Центр каждого слова. Слова рисуются по отдельности: одно может вырасти или сменить цвет, соседи не сдвинутся."""
+           top: float, left: float | None = None) -> list[tuple[float, float]]:
+    """Центр каждого слова; left — строки от левого края, а не по центру. Слова рисуются по отдельности: одно может вырасти или сменить цвет, соседи не сдвинутся."""
     at = [(0.0, 0.0)] * len(words)
     for row in rows:
         widths = [text_width(words[i], fonts[i], sizes[i], spacing) for i in row]
         gap = text_width(" ", fonts[row[0]], sizes[row[0]], spacing)
         height = max(sizes[i] for i in row) * ROW_HEIGHT
-        x = (W - sum(widths) - gap * (len(row) - 1)) / 2
+        x = (W - sum(widths) - gap * (len(row) - 1)) / 2 if left is None else left
         for i, w in zip(row, widths):
             at[i] = (x + w / 2, top + height / 2)
             x += w + gap
@@ -228,7 +219,7 @@ def fact_events(a: float, b: float, text: str, note: str, frames: list[str], fon
     Возвращает события и нижнюю границу блока. Движение — по событию на кадр: \\move в ASS только равномерный."""
     if font.endswith(("Medium", "Light")):
         font = "MB Montserrat"  # тонкие буквы на живом видео теряются
-    bold = 0 if font.endswith("Black") else 1
+    bold = int(font in styles.BOLD)
     avail, top = W * 0.86, H * 0.075
     words, note = _clean(text).split(), _clean(note)
     counted = [_clean(f).split() for f in frames]
@@ -287,14 +278,21 @@ def fact_events(a: float, b: float, text: str, note: str, frames: list[str], fon
 
 
 ROW_HEIGHT = 1.04  # высота строки в размерах шрифта
-SERIF_FONT, SERIF_K = "MB Playfair Italic", 1.75  # акцентное слово «журнального» стиля: шрифт и во сколько раз крупнее
+APPEAR = ("pop", "editorial", "rise", "blur")  # слово появляется, когда звучит; в остальных строка видна сразу
+SERIF_FONT, SERIF_K = "MB Cormorant Italic", 2.1  # главное слово «журнального» стиля: шрифт и во сколько раз крупнее
+
+
+def _weights(font: str) -> tuple[str, str]:
+    """Тонкое и жирное начертание для «жирнеет по голосу»: пары есть у Montserrat и Inter Tight."""
+    family = "MB Montserrat" if font.startswith("MB Montserrat") else "MB Inter Tight"
+    return family + " Light", family + " Black"
 
 
 def write_ass(path, lines: list[list], opt, W: int, H: int, keywords: dict | None = None,
-              hook_text: str = "", hook_dur: float = 2.5, facts: list = ()) -> list[int]:
+              facts: list = (), skip_until: float = 0) -> list[int]:
     """keywords: {(номер строки, номер слова): True или эмоция из EMOTIONS} — слова, которые красим акцентным
     цветом или анимируем по эмоции.
-    facts: [(начало, конец, текст, пояснение, кадры счётчика)]. Возвращает нижнюю границу каждого факта в пикселях."""
+    facts: [(начало, конец, текст, пояснение, кадры счётчика)]. skip_until — до этого времени место занял заголовок. Возвращает нижнюю границу каждого факта в пикселях."""
     k = H / 288
     size = SUB_SIZES.get(opt.sub_size, 14) * k
     try:
@@ -307,20 +305,14 @@ def write_ass(path, lines: list[list], opt, W: int, H: int, keywords: dict | Non
     except ValueError:
         accent = "&H0000E0FF"
     font = styles.FONT_NAMES.get(opt.sub_font, "MB Montserrat")
-    anim = opt.sub_anim if opt.sub_anim in ANIMATIONS else "focus"
+    anim = opt.sub_anim if opt.sub_anim in ANIMATIONS else "clean"
     caps = opt.sub_style == "caps"
     # фона и размытого ореола нет: только контур по буквам, иначе белый текст пропадает на светлом кадре
     edge = "FFFFFF" if dark else "000000"
-    border, edge_alpha = (1.5 * k, "00") if anim == "impact" else (0.6 * k, "38")
-    bold = "0" if font.endswith(("Medium", "Light", "Black")) else "-1"  # у этих файлов своя толщина, синтетический bold портит
+    border, edge_alpha = (1.5 * k, "00") if anim in ("pop", "slam") else (0.6 * k, "38")
+    bold = -int(font in styles.BOLD)
     spacing = round((0.5 if caps and font.endswith("Light") else 0.1) * k, 1)  # тонкий капс с разрядкой читается лучше
     margin_v = 0 if opt.sub_pos == "center" else int(45 * k)
-    try:  # текст на плашке заголовка: тёмный на светлой (жёлтой, белой), белый на тёмной
-        r, g, b = (int(styles.to_hex(opt.sub_hl_color)[i:i + 2], 16) for i in (1, 3, 5))
-        box_text = "&H00111111" if 0.299 * r + 0.587 * g + 0.114 * b > 160 else "&H00FFFFFF"
-    except ValueError:
-        box_text = "&H00111111"
-
     head = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {W}
@@ -331,7 +323,7 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Default,{font},{size:.0f},{primary},{accent},&H{edge_alpha}{edge},&H90000000,{bold},0,0,0,100,100,{spacing},0,1,{border:.1f},0,5,0,0,0,1
-Style: Plate,{font},{size:.0f},{box_text},{box_text},&H00000000,&H00000000,{bold},0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
+Style: Plate,{font},{size:.0f},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,{bold},0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -341,14 +333,18 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     avail = W * 0.88
     for li, line in enumerate(lines):
         line_start, line_end = line[0][0], line[-1][1]
+        if line_start < skip_until:
+            continue
         next_start = lines[li + 1][0][0] if li + 1 < len(lines) else line_end + 0.5
         line_end = max(line_end, min(next_start, line_end + 0.4))  # держим строку чуть дольше, без наложения
         shown = [_clean(w[2].upper() if caps else w[2]) for w in line]
         # крупный размер: уменьшаем строку, если её самое длинное слово не влезает в кадр (запас — на рост слова)
-        fs = fit_size(shown, font, size, avail, spacing, 1.12)
-        fonts, sizes = [font] * len(line), [fs] * len(line)
+        thin, fat = _weights(font)
+        face = fat if anim == "weight" else font  # место держим под жирное слово, чтобы соседи не прыгали
+        fs = fit_size(shown, face, size * (1.6 if anim == "slam" else 1), avail, spacing, 1.12)
+        fonts, sizes = [face] * len(line), [fs] * len(line)
         big = None
-        if anim == "serif":  # главное слово: выбранное ИИ, иначе самое длинное; стоит своей строкой
+        if anim == "editorial":  # главное слово: выбранное ИИ, иначе самое длинное; стоит своей строкой
             big = next((j for j in range(len(line)) if (li, j) in keywords), max(range(len(line)), key=lambda j: len(shown[j])))
             shown[big] = shown[big].strip(".,:;…").lower() if caps else shown[big].strip(".,:;…")
             fonts[big], sizes[big] = SERIF_FONT, fit_size([shown[big]], SERIF_FONT, fs * SERIF_K, avail, 0, 1.05)
@@ -361,42 +357,59 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         height = sum(max(sizes[i] for i in row) * ROW_HEIGHT for row in rows)
         top = {"top": margin_v, "center": (H - height) / 2}.get(opt.sub_pos, H - margin_v - height)
 
-        for j, (w, (x, y)) in enumerate(zip(line, _place(shown, rows, fonts, sizes, spacing, W, top))):
-            begins = w[0] if anim in ("reveal", "serif") and j else line_start
+        left = W * 0.08 if anim == "editorial" else None
+        for j, (w, (x, y)) in enumerate(zip(line, _place(shown, rows, fonts, sizes, spacing, W, top, left))):
+            begins = w[0] if anim in APPEAR and j else line_start
             on = max(int((w[0] - begins) * 1000), 0)  # когда слово звучит, от начала его события
             off = int(((line[j + 1][0] if j + 1 < len(line) else line_end) - begins) * 1000)
+            last = j + 1 == len(line)
             key = keywords.get((li, j))
-            if key is True and anim in ("focus", "impact"):  # тут цветом горит слово, которое звучит: второе цветное путает
+            if key is True and anim in ("pop", "fill", "weight"):  # тут цветом горит слово, которое звучит: второе цветное путает
                 key = None
-            tags = f"\\pos({x:.0f},{y:.0f})" + (f"\\fs{sizes[j]:.0f}" if abs(sizes[j] - size) > 0.5 else "")
+            place = f"\\pos({x:.0f},{y:.0f})"
+            tags = f"\\fs{sizes[j]:.0f}" if abs(sizes[j] - size) > 0.5 else ""
             if key in EMOTIONS:
-                tags += emotion_tags(key, on)
+                tags += emotion_tags(key, 0 if anim == "weight" else on)  # у «жирнеет» звучащее слово — своё событие
             elif key or j == big:
                 tags += f"\\c{accent}"
-            if j == big:
-                tags += f"\\fn{SERIF_FONT}\\b0\\fsp0"
-            if anim in ("reveal", "serif"):  # слово поднимается на место, пока проявляется
-                tags = tags.replace(f"\\pos({x:.0f},{y:.0f})", f"\\move({x:.0f},{y + fs * 0.22:.0f},{x:.0f},{y:.0f},0,140)\\fad(110,0)")
-            elif anim == "soft":
-                tags += "\\fad(180,120)"
-            elif anim == "focus" and not key:  # ещё не прозвучало — полупрозрачное, звучит — цветом, прозвучало — обычное
-                if on:
-                    tags += f"\\1a&H80&\\3a&HA0&\\t({on},{on + 90},\\1a&H00&\\3a&H{edge_alpha}&\\c{accent})"
-                else:  # первое слово сразу яркое: иначе первый кадр строки пустой
+            if anim == "weight":  # тонкое → жирное, пока звучит → снова тонкое
+                for a, b, name in ((0, on, thin), (on, off, fat), (off, None, thin)):
+                    t0, t1 = begins + a / 1000, line_end if b is None or (last and name == fat) else begins + b / 1000
+                    if t1 - t0 > 0.005 and not (last and b is None):
+                        color = f"\\c{accent}" if name == fat and not key else ""
+                        shift = tags if name == fat else re.sub(r"\\c&H\w+|\\t\(.*?\)", "", tags)
+                        events.append((t0, t1, "Default", f"{{{place}\\fn{name}\\b0{shift}{color}}}{shown[j]}", 0))
+                continue
+            word = shown[j]
+            if anim == "clean" and on:  # ещё не прозвучало — полупрозрачное; первое слово сразу яркое, иначе кадр строки пустой
+                tags += f"\\1a&H90&\\3a&HB0&\\t({on},{on + 120},\\1a&H00&\\3a&H{edge_alpha}&)"
+            elif anim == "pop":
+                tags += "\\fscx70\\fscy70\\t(0,80,\\fscx108\\fscy108)\\t(80,150,\\fscx100\\fscy100)" if not key else ""
+                if not key:
+                    tags += f"\\c{accent}" + ("" if last else f"\\t({off},{off + 80},\\c{primary})")
+            elif anim == "fill" and not key:  # заливка идёт по буквам, пока слово звучит
+                spoken = max(min(int((w[1] - w[0]) * 100), (off - on) // 10), 8)
+                tags += f"\\1c{accent}\\2c{primary}\\2a&H50&\\k{on // 10}}}{{\\kf{spoken}"
+            elif anim == "slam":  # входы чередуются: удар из глубины, выезд снизу
+                if li % 2:
+                    place = f"\\move({x:.0f},{y + fs * 0.5:.0f},{x:.0f},{y:.0f},0,110)"
+                    tags += "\\fad(60,0)"
+                elif not key:
+                    tags += "\\fscx135\\fscy135\\t(0,110,0.5,\\fscx100\\fscy100)"
+                if not key and li % 4 == 2:  # акцент не на каждом слове
                     tags += f"\\c{accent}"
-                if j + 1 < len(line):
-                    tags += f"\\t({off},{off + 140},\\c{primary})"
-            elif anim == "focus" and on:
-                tags += f"\\1a&H80&\\3a&HA0&\\t({on},{on + 90},\\1a&H00&\\3a&H{edge_alpha}&)"
-            elif anim == "impact" and not key:
-                tags += f"\\t({on},{on + 60},\\c{accent}\\fscx107\\fscy107)"
-                if j + 1 < len(line):
-                    tags += f"\\t({off},{off + 80},\\c{primary}\\fscx100\\fscy100)"
-            events.append((begins, line_end, "Default", "{" + tags + "}" + shown[j], 0))
-
-    # заголовок: сплошная скруглённая плашка цвета акцента, текст контрастный к ней
-    if hook_text:
-        events += plate(0, hook_dur, hook_text.upper(), font, size * 0.9, accent, box_text, W, H * 0.1, 2)
+            elif anim == "editorial":
+                tags += "\\fad(140,0)"
+                if j == big:
+                    tags += f"\\fn{SERIF_FONT}\\b0\\fsp0" + ("" if key in EMOTIONS else "\\fscx112\\fscy112\\t(0,420,0.4,\\fscx100\\fscy100)")
+                else:
+                    place = f"\\move({x:.0f},{y + fs * 0.2:.0f},{x:.0f},{y:.0f},0,160)"
+            elif anim == "rise":  # маска по нижней линии строки: слово выходит из-под неё
+                low = y + sizes[j] * 0.62
+                place = f"\\move({x:.0f},{y + sizes[j] * 1.1:.0f},{x:.0f},{y:.0f},0,170)\\clip(0,0,{W},{low:.0f})"
+            elif anim == "blur":  # контур появляется в конце: при нём libass размывает только обводку, а не буквы
+                tags += f"\\bord0\\blur{0.9 * k * 2:.0f}\\fad(120,0)\\t(0,260,\\blur0)\\t(200,300,\\bord{border:.1f})"
+            events.append((begins, line_end, "Default", "{" + place + tags + "}" + word, 0))
 
     bottoms = []
     for a, b, text, note, frames in facts:

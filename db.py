@@ -45,6 +45,11 @@ conn.executescript(
         right   TEXT,
         PRIMARY KEY (user_id, wrong)
     );
+    CREATE TABLE IF NOT EXISTS sessions (   -- последний ролик клиента: правки работают и после перезапуска бота
+        user_id INTEGER PRIMARY KEY,
+        data    TEXT,       -- JSON, собирает и читает bot.save_session / bot.current
+        saved   TEXT
+    );
     """
 )
 
@@ -294,6 +299,26 @@ def get_fixes(user_id: int) -> list[tuple[str, str]]:
 
 def add_fix(user_id: int, wrong: str, right: str):
     conn.execute("INSERT OR REPLACE INTO user_fixes (user_id, wrong, right) VALUES (?, ?, ?)", (user_id, wrong, right))
+    conn.commit()
+
+
+SESSION_DAYS = 7  # сколько дней помним последний ролик для правок
+
+
+def save_session(user_id: int, data: str):
+    conn.execute("INSERT OR REPLACE INTO sessions (user_id, data, saved) VALUES (?, ?, ?)", (user_id, data, now()))
+    conn.execute("DELETE FROM sessions WHERE saved < ?", ((datetime.now() - timedelta(days=SESSION_DAYS)).isoformat(timespec="seconds"),))
+    conn.commit()
+
+
+def load_session(user_id: int) -> str | None:
+    since = (datetime.now() - timedelta(days=SESSION_DAYS)).isoformat(timespec="seconds")
+    row = conn.execute("SELECT data FROM sessions WHERE user_id = ? AND saved >= ?", (user_id, since)).fetchone()
+    return row["data"] if row else None
+
+
+def drop_session(user_id: int):
+    conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
     conn.commit()
 
 

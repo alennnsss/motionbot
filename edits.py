@@ -5,13 +5,16 @@
   «замени привет на сәлем», «сделай квадрат», «музыку тише».
 """
 
+import random
 import re
 
 import editor
 import styles
+import subs
+import titles
 from editor import EditOptions
 
-SIZES = list(editor.SUB_SIZES)  # S, M, L, XL
+SIZES = list(subs.SUB_SIZES)  # S, M, L, XL
 VOLUMES = ["low", "mid", "high"]
 
 SUB_WORDS = r"(субтитр|текст|шрифт|букв|надпис)"
@@ -29,7 +32,8 @@ HELP = (
     "• другую музыку / убери вжухи\n"
     "• обрежь первые 3 сек\n"
     "• найди фото горы Алматы\n"
-    "• заголовок: 3 ошибки новичков\n\n"
+    "• заголовок: 3 ошибки новичков\n"
+    "• другой стиль заголовка / финал: маркер\n\n"
     "Можно несколько правок сразу, каждую с новой строки."
 )
 
@@ -43,6 +47,40 @@ def _step(values: list, current, delta: int):
     return values[max(0, min(len(values) - 1, i + delta))]
 
 
+QUOTED = r"[«\"'“](.+?)[»\"'”]"
+WORD_FIX = [re.compile(p, re.IGNORECASE) for p in (  # сначала в кавычках: там слово может быть любым
+    rf"(?:замени|исправь|поправь|поменяй|измени)\s+(?:слово\s+)?{QUOTED}\s+на\s+[«\"'“]?(.+?)[»\"'”]?\s*[.!]?$",
+    r"(?:замени|исправь|поправь|поменяй|измени)\s+(?:слово\s+)?(.+?)\s+на\s+[«\"'“]?(.+?)[»\"'”]?\s*[.!]?$",
+    r"вместо\s+(?:слова\s+)?[«\"'“]?(.+?)[»\"'”]?\s+(?:напиши|поставь|пиши|надо|должно быть)\s+[«\"'“]?(.+?)[»\"'”]?\s*[.!]?$",
+    r"^(?:там\s+)?не\s+[«\"'“]?(.+?)[»\"'”]?,\s*а\s+[«\"'“]?(.+?)[»\"'”]?\s*[.!]?$")]
+# «поменяй музыку на весёлую», «измени цвет на красный» — это настройки, а не слова в субтитрах
+NOT_A_WORD = re.compile(r"\b(музык|трек|цвет|шрифт|формат|стил|размер|заголов|слайд|концовк|фон\b|анимац|звук|вжух|субтитр|фото|картинк|длин|язык)",
+                        re.IGNORECASE)
+
+
+def word_fix(text: str) -> tuple[str, str] | None:
+    """«замени X на Y», «вместо X напиши Y», «не X, а Y» → (X, Y)."""
+    for i, pattern in enumerate(WORD_FIX):
+        m = pattern.search(text.strip())
+        if m and (i == 0 or not NOT_A_WORD.search(m.group(1))):
+            return m.group(1).strip(), m.group(2).strip()
+    return None
+
+
+def _title_style(t: str, kind: dict, current: str) -> str | None:
+    """Вариант заголовка или финала: по названию, по номеру или просто «другой стиль»."""
+    _, colon, own = t.partition(":")
+    if colon:  # «заголовок: маркер» — вариант, а «заголовок: маркер для доски» — уже свой текст
+        return next((k for k, (title, _) in kind.items() if title.lower() == own.strip(" «»\"")), None)
+    named = next((k for k, (title, _) in kind.items() if re.search(rf"\b{re.escape(title.lower())}", t)), None)
+    m = re.search(r"(?:стил\w*|вариант\w*|оформлени\w*|номер)\s*(?:номер\s*|№\s*)?(\d+)", t)
+    if named or (m and 1 <= int(m.group(1)) <= len(kind)):
+        return named or list(kind)[int(m.group(1)) - 1]
+    if re.search(r"(стил|вариант|оформлени|дизайн|анимац)", t):
+        return random.choice([k for k in kind if k != current])
+    return None
+
+
 def apply_edits(text: str, o: EditOptions) -> list[str]:
     """Меняет настройки o по тексту. Возвращает список понятых правок (пустой, если ничего не понял)."""
     done = []
@@ -51,16 +89,26 @@ def apply_edits(text: str, o: EditOptions) -> list[str]:
         if not t:
             continue
 
-        # исправление слова в субтитрах: «замени X на Y»
-        m = re.search(r"замени\s+[«\"']?(.+?)[»\"']?\s+на\s+[«\"']?(.+?)[»\"']?\s*$", part.strip(), re.IGNORECASE)
-        if m:
-            o.replacements.append((m.group(1), m.group(2)))
+        # исправление слова в субтитрах и титрах
+        fix = word_fix(part)
+        if fix:
+            o.replacements.append(fix)
             o.subtitles = True
-            done.append(f"заменю «{m.group(1)}» на «{m.group(2)}» в субтитрах")
+            done.append(f"заменю «{fix[0]}» на «{fix[1]}»")
             continue
 
         # свой текст финального слайда и заголовка: «слайд: Звони сейчас», «заголовок: 3 ошибки новичков»
-        m = re.search(r"(?:финальн\w*\s+)?(?:слайд\w*|в конце напиши)\s*[:—-]\s*(.+)$", part.strip(), re.IGNORECASE)
+        head, tail = re.search(r"заголов", t), re.search(r"(финал|слайд|концовк)", t)
+        if head or tail:
+            kind, field = (titles.INTROS, "hook") if head else (titles.OUTROS, "cta")
+            style = _title_style(t, kind, getattr(o, f"{field}_style")) if not re.search(REMOVE, t) else None
+            if style:
+                setattr(o, field, True)
+                setattr(o, f"{field}_style", style)
+                setattr(o, "intro_ref" if head else "cta_ref", "")
+                done.append(f"{'заголовок' if head else 'финальный слайд'}: стиль «{kind[style][0]}»")
+                continue
+        m = re.search(r"(?:финальн\w*\s+)?(?:слайд\w*|финал\w*|в конце напиши)\s*[:—-]\s*(.+)$", part.strip(), re.IGNORECASE)
         if m:
             o.cta, o.cta_text = True, m.group(1).strip(" «»\"")[:150]
             done.append(f"финальный слайд: «{o.cta_text}»")
@@ -117,14 +165,17 @@ def apply_edits(text: str, o: EditOptions) -> list[str]:
                     o.sub_hl_color = color
                     done.append(f"цвет подсветки: {color}")
                     break
-        anim = ("none" if re.search(r"без анимац", t) else "focus" if re.search(r"(караоке|подсвечива)", t)
-                else "serif" if re.search(r"(журнал|с засечк|акцент|главн\w* слов\w* крупн)", t)
-                else "impact" if re.search(r"(ударн|выпрыг|прыга)", t)
-                else "reveal" if re.search(r"(печата|по одному появл|слово за слов|выезжа|снизу вверх)", t)
-                else "soft" if sub_ctx and re.search(r"(плавн|мягк)", t) else None)
+        anim = ("none" if re.search(r"без анимац", t) else "fill" if re.search(r"(караоке|заливк|закраш)", t)
+                else "editorial" if re.search(r"(журнал|с засечк|акцент|главн\w* слов\w* крупн)", t)
+                else "slam" if re.search(r"(ударн|огромн\w* слов)", t)
+                else "pop" if re.search(r"(хайп|выпрыг|прыга)", t)
+                else "rise" if re.search(r"(печата|по одному появл|слово за слов|выезжа|снизу вверх)", t)
+                else "weight" if re.search(r"(жирне|тонк\w* и жирн)", t)
+                else "clean" if re.search(r"(подсвечива|по голосу)", t)
+                else "blur" if sub_ctx and re.search(r"(плавн|мягк|размыт)", t) else None)
         if anim:
             o.sub_anim, o.subtitles = anim, True
-            done.append(f"анимация субтитров: {anim}")
+            done.append(f"анимация субтитров: {subs.ANIMATION_NAMES[anim].lstrip('✨🔥🎤💥✒️🅱️⬆️🌫 ').lower()}")
 
         # --- субтитры ---
         if re.search(r"субтитр", t) and re.search(REMOVE, t):
@@ -168,7 +219,7 @@ def apply_edits(text: str, o: EditOptions) -> list[str]:
                 o.sub_font = styles.FONTS[int(m.group(1)) - 1][0]
                 done.append(f"шрифт: {o.sub_font}")
             else:
-                for title, _, _ in styles.FONTS:
+                for title, _, _ in sorted(styles.FONTS, key=lambda f: -len(f[0])):  # «Inter Tight Black» раньше «Inter Tight»
                     if title.lower() in t:
                         o.sub_font = title
                         done.append(f"шрифт: {title}")

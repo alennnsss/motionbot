@@ -10,6 +10,7 @@ Groq, OpenRouter, Qwen) и локальная Ollama (ollama.com) — по оч�
 """
 
 import base64
+import difflib
 import io
 import json
 import logging
@@ -23,6 +24,7 @@ from PIL import Image
 import slides
 import styles
 import subs
+import titles
 from config import (ANTHROPIC_API_KEY, CLAUDE_MODEL, LLM_API_KEY, LLM_API_URL, LLM_MODEL, LLM_VISION_MODEL, MUSIC_DIR,
                     OLLAMA_MODEL, OLLAMA_URL, OLLAMA_VISION_MODEL, SFX_DIR)
 
@@ -253,8 +255,7 @@ FIELDS = {
     "sfx_track": " | ".join(f'"{n}"' for n in SFX_CHOICES) + ' — какой вжух; "ai" = ИИ сам выберет звук и моменты',
     "sfx_volume": '"low" | "mid" | "high"',
     "smart_cut": "bool — выбрать самый интересный кусок (вместе с max_len)",
-    "sub_anim": '"focus" (подсветка по голосу) | "reveal" (слово за словом) | "impact" (удар цветом и размером) | '
-                '"serif" (главное слово крупным курсивом) | "soft" (мягко всей строкой) | "none"',
+    "sub_anim": "анимация субтитров: " + " | ".join(f'"{k}" ({v})' for k, v in subs.ANIMATION_NAMES.items()),
     "photo_style": '"card" (карточка сверху) | "top" (верхняя половина кадра) | "full" (на весь экран) — как показывать картинки',
     "term_images": "bool — сам показывать картинку/логотип, когда в речи звучит название (C++, Python, город)",
     "sub_hl_color": "цвет подсветки слов, как sub_color",
@@ -263,9 +264,11 @@ FIELDS = {
     "remove_fillers": "bool — вырезать слова-паразиты (э-э, ну, короче)",
     "audio_clean": "bool — убрать шум и выровнять громкость голоса",
     "hook": "bool — заголовок в первые секунды",
+    "hook_style": "вид заголовка: \"auto\" | " + " | ".join(f'"{k}" ({v[0]})' for k, v in titles.INTROS.items()),
     "hook_text": "str — текст заголовка (пусто = придумать)",
     "cta": "bool — финальный слайд с призывом",
     "cta_text": "str — текст финального слайда",
+    "cta_style": "вид финального слайда: \"auto\" | " + " | ".join(f'"{k}" ({v[0]})' for k, v in titles.OUTROS.items()),
     "cta_bg": "цвет фона финального слайда, как sub_color",
     "ai_plan": "bool — монтаж как у агентства: ИИ сам ставит перебивки",
     "facts": "bool — когда звучит дата, цена, цифра или важное название, показать его крупной карточкой над человеком",
@@ -276,7 +279,7 @@ EDIT_SYSTEM = (
     "Переведи её в изменения настроек. Доступные настройки:\n"
     + "\n".join(f"- {k}: {v}" for k, v in FIELDS.items())
     + "\n\nОтветь JSON: {\"changes\": {настройка: значение}, \"replacements\": [[\"было\", \"стало\"]] — "
-    "исправления слов в субтитрах, \"photo_queries\": [\"что искать на английском\"] — если просят добавить фото, "
+    "исправления слов в субтитрах и заголовках («было» — ровно как в ролике), \"photo_queries\": [\"что искать на английском\"] — если просят добавить фото, "
     "\"summary\": \"коротко по-русски, что поменял\"}. Меняй только то, о чём просят. "
     "Если правка непонятна, верни пустой changes и summary \"\"."
 )
@@ -293,6 +296,7 @@ def _valid(field: str, value, current):
         "music_track": set(MUSIC_CHOICES), "sfx_track": set(SFX_CHOICES),
         "sub_font": {t for t, _, _ in styles.FONTS},
         "sub_anim": set(subs.ANIMATIONS), "photo_style": {"card", "top", "full"},
+        "hook_style": {"auto", *titles.INTROS}, "cta_style": {"auto", *titles.OUTROS},
     }
     if field in allowed:
         return value if value in allowed[field] else None
@@ -501,7 +505,7 @@ def clean_plan(data: dict, sents: list[dict]) -> dict:
 # ---------- 2в. «ИИ смонтирует всё сам»: настройки, музыка, вжухи ----------
 
 AUTO_FIELDS = ["cut_silence", "remove_fillers", "subtitles", "sub_keywords", "sub_emotions", "audio_clean",
-               "color", "color_preset", "fades", "aspect", "reframe", "max_len", "hook", "hook_text", "cta", "cta_text", "cta_bg",
+               "color", "color_preset", "fades", "aspect", "reframe", "max_len", "hook", "hook_text", "hook_style", "cta", "cta_text", "cta_style", "cta_bg",
                "ai_plan", "facts", "music_volume", "sfx_volume"]  # музыка и вжухи есть всегда
 
 AUTO_SYSTEM = (
@@ -517,6 +521,8 @@ AUTO_SYSTEM = (
     "- если в кадре уже есть вшитые субтитры, не ставь свои;\n"
     "- cta включай, только если автор сам к чему-то призывает, и пиши cta_text его словами: не придумывай подарки, "
     "скидки и обещания;\n"
+    "- hook_style и cta_style выбирай под тему и разные по духу: «поиск», «уведомление», «сообщение» — для лёгких тем, «обложка», "
+    "«текст за человеком» — для экспертных, фото — если тему легко показать картинкой;\n"
     "- hook_text — до 6 слов на языке ролика, только о том, что правда есть в ролике.\n"
     "Ответь JSON: {\"settings\": {настройка: значение}, \"summary\": \"одно предложение клиенту до 120 знаков: что за ролик "
     "и какой монтаж ты выбрал\"}."
@@ -765,6 +771,21 @@ def hook_title(text: str) -> str:
     return str(data.get("hook") or "").strip()[:80]
 
 
+def photo_query(text: str) -> str:
+    data = ask_json(
+        "Подбери фото к титру ролика: придумай запрос для фотостока на английском, 2-4 слова, один понятный предмет, место или "
+        "действие по смыслу текста. Не лица крупно и не надписи. Ответь JSON: {\"query\": \"...\"}.", text[:300])
+    return str(data.get("query") or "").strip()[:80]
+
+
+def _misheard(old: str, new: str, dictionary: str) -> bool:
+    """Ослышка похожа на верное слово по буквам. Непохожее русское («инженеры» → «исследователи») — ИИ переписал речь.
+    Латиницу и слова из словаря не сверяем: «Чат Джи Пи Ти» и ChatGPT по буквам не похожи."""
+    if new.lower() in dictionary.lower() or not re.fullmatch(r"[а-яёәғқңөұүһі\s-]+", (old + new).lower()):
+        return True
+    return difflib.SequenceMatcher(None, old.lower(), new.lower()).ratio() >= 0.5
+
+
 def correct_words(text: str, dictionary: str) -> list[tuple[str, str]]:
     """Находит слова, которые распознались неправильно (имена, термины), по контексту и словарю."""
     data = ask_json(
@@ -780,8 +801,9 @@ def correct_words(text: str, dictionary: str) -> list[tuple[str, str]]:
     fixes = []
     for pair in data.get("fixes") or []:
         if isinstance(pair, list) and len(pair) == 2 and all(isinstance(x, str) and x.strip() for x in pair):
-            if pair[0].strip().lower() != pair[1].strip().lower():
-                fixes.append((pair[0].strip(), pair[1].strip()))
+            old, new = pair[0].strip(), pair[1].strip()
+            if old.lower() != new.lower() and _misheard(old, new, dictionary):
+                fixes.append((old, new))
     return fixes[:30]
 
 

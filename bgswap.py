@@ -88,3 +88,14 @@ def person_columns(src: Path, times: list[float], width: int = 320) -> np.ndarra
     if total is None or total.sum() < 0.02 * area:  # меньше пары процентов кадра — человека нет
         return None
     return total / total.sum()
+
+
+def head_top(mask: Path, t: float) -> float | None:
+    """Где на маске начинается голова: доля высоты сверху. None — человека нет (низ маски белый всегда, его не считаем)."""
+    out = subprocess.run([FFMPEG, "-loglevel", "error", "-ss", f"{t:.3f}", "-i", str(mask), "-frames:v", "1", "-vf", "scale=90:160",
+                          "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True).stdout
+    if len(out) != 90 * 160:
+        return None
+    rows = (np.frombuffer(out, np.uint8).reshape(160, 90) > 128).mean(axis=1) > 0.05
+    top = int(rows.argmax()) / 160
+    return top if rows.any() and top < DESK[0] else None

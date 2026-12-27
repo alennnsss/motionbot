@@ -1,6 +1,6 @@
 """Рисует картинки-примеры шрифтов и цветов субтитров (их бот отправляет в опросе).
 
-Запуск: python tools/make_previews.py  (нужен Pillow: pip install pillow и ffmpeg с libass)
+Запуск: python tools/make_previews.py [фото человека] [фото для титров...]  (нужен Pillow: pip install pillow и ffmpeg с libass)
 """
 
 import os
@@ -15,7 +15,10 @@ from PIL import Image, ImageDraw, ImageFont
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from styles import COLORS, FONTS  # noqa: E402
+import bgswap  # noqa: E402
 import subs  # noqa: E402
+import titles  # noqa: E402
+from photos import _cover  # noqa: E402
 from config import FFMPEG  # noqa: E402
 
 SAMPLE = "Сәлем, Қазақстан! 2026"
@@ -55,7 +58,7 @@ def colors_preview():
 
 def styles_preview():
     """Готовые стили: рисуем настоящими субтитрами через ffmpeg, как в итоговом видео."""
-    cell_w, cell_h, cols = 540, 260, 3
+    cell_w, cell_h, cols = 540, 280, 2
     frame_h = cell_w * 16 // 9  # размер текста как в вертикальном ролике
     keys = list(subs.PRESETS)
     rows = (len(keys) + cols - 1) // cols
@@ -85,7 +88,7 @@ def styles_preview():
 
 def animations_preview():
     """Короткое зацикленное видео со всеми анимациями субтитров (бот шлёт его как GIF)."""
-    cell_w, cell_h, cols = 360, 200, 2
+    cell_w, cell_h, cols = 360, 200, 3
     frame_h = cell_w * 16 // 9
     keys = subs.ANIMATIONS
     words = [[0.3, 0.75, "снимаем"], [0.8, 1.25, "видео"], [1.3, 2.2, "красиво"]]
@@ -94,7 +97,7 @@ def animations_preview():
         fonts = os.path.relpath(ROOT / "fonts", os.path.realpath(tmp))  # /var — симлинк на /private/var
         cells = []
         for i, key in enumerate(keys):
-            opt = SimpleNamespace(sub_font="Montserrat Medium", sub_color="white", sub_hl_color="yellow", sub_size="M",
+            opt = SimpleNamespace(sub_font="Inter Tight", sub_color="white", sub_hl_color="yellow", sub_size="M",
                                   sub_style="outline", sub_anim=key, sub_words=3, sub_pos="center")
             ass = Path(tmp, f"{key}.ass")
             subs.write_ass(ass, [words], opt, cell_w, frame_h, {})
@@ -118,8 +121,47 @@ def animations_preview():
                         str(OUT / "animations.mp4")], cwd=tmp, check=True)
 
 
+def titles_preview(person: Path, pics: list[Path]):
+    """Все заголовки и финалы на одном видео с номерами, как на кнопках. person — вертикальное фото человека."""
+    W, H, w, h, cols, bar = 540, 960, 216, 384, 5, 34
+    face = _cover(Image.open(person).convert("RGB"), W, H)
+    label = ImageFont.truetype(str(ROOT / "fonts" / titles.SEMI), 17)
+    with tempfile.TemporaryDirectory() as tmp:
+        still, clip, mask = Path(tmp, "f.png"), Path(tmp, "f.mp4"), Path(tmp, "m.mkv")
+        face.save(still)
+        subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-loop", "1", "-t", "1", "-i", str(still), "-pix_fmt", "yuv420p", str(clip)], check=True)
+        bgswap.person_mask(clip, mask, (W, H), 0, 1, [(0, 1)])
+        subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-ss", "0.5", "-i", str(mask), "-frames:v", "1", str(still)], check=True)
+        cut = face.convert("RGBA")
+        cut.putalpha(Image.open(still).convert("L"))
+        head = bgswap.head_top(mask, 0.5) or 0.3
+    for prefix, kind, text, sec, name in (("i", titles.INTROS, "3 ошибки новичков", titles.INTRO_SEC, "intros.mp4"),
+                                          ("o", titles.OUTROS, "Пиши «ХОЧУ» в директ", titles.OUTRO_SEC, "outros.mp4")):
+        sc = titles.Scene(W, H, text, photos=[Image.open(p) for p in pics], frames=[face], head=head)
+        draws = [getattr(titles, f"{prefix}_{key}")(sc) for key in kind]
+        rows = -(-len(draws) // cols)
+
+        def frame(t):
+            sheet = Image.new("RGB", (cols * w, rows * (h + bar)), (18, 18, 20))
+            pen = ImageDraw.Draw(sheet)
+            for i, (draw, (title, _)) in enumerate(zip(draws, kind.values())):
+                img = face.convert("RGBA")
+                img.alpha_composite(draw(min(t, sec - 1 / titles.FPS)))
+                if draw is draws[0] and prefix == "i":  # «текст за человеком»: человек поверх текста
+                    img.alpha_composite(cut)
+                x, y = (i % cols) * w, (i // cols) * (h + bar)
+                sheet.paste(img.convert("RGB").resize((w - 4, h), Image.LANCZOS), (x + 2, y + bar))
+                pen.text((x + w / 2, y + bar / 2), f"{i + 1}. {title}", font=label, fill=(235, 235, 240), anchor="mm")
+            return sheet.convert("RGBA")
+        (OUT / name).unlink(missing_ok=True)
+        titles._encode(frame, sec + 0.5, cols * w, rows * (h + bar), OUT / name,
+                       ["-c:v", "libx264", "-crf", "27", "-preset", "slow", "-pix_fmt", "yuv420p", "-movflags", "+faststart"])
+
+
 if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)
+    if len(sys.argv) > 1:
+        titles_preview(Path(sys.argv[1]), [Path(p) for p in sys.argv[2:]])
     fonts_preview()
     colors_preview()
     styles_preview()

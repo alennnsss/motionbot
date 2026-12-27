@@ -154,7 +154,7 @@ async def main():
     assert [q[0] for q in s.quiz[:2]] == ["sub_font", "sub_color"], [q[0] for q in s.quiz]
     await press(2, "ans:sub_font:3")
     await press(2, "ans:sub_font:5")  # второе нажатие на старую кнопку
-    assert s.options.sub_font == "Roboto" and s.quiz[0][0] == "sub_color"
+    assert s.options.sub_font == "Montserrat Black" and s.quiz[0][0] == "sub_color"
     await press(2, "ans:sub_color:1")
     assert s.options.sub_color == "yellow"
     s.stop_waiting()
@@ -168,7 +168,7 @@ async def main():
     bot.photos.to_jpg = lambda raw, path: path.write_bytes(b"x")
     await press(2, "opt:cta")
     await press(2, "ans:cta_text:0")
-    await press(2, "ans:cta_ref:1")
+    await press(2, "ans:cta_style:16")  # последний вариант — «Как на моём фото»
     assert s.awaiting_ref == "cta"
     await say(2, photo=[PhotoSize(file_id="P", file_unique_id="p", width=1, height=1)])
     assert s.options.cta_ref and not s.awaiting_ref and not s.quiz, s
@@ -184,7 +184,50 @@ async def main():
     # стиль прошлого ролика повторяется, тексты и файлы — нет
     new = bot.Session(2, 2, "f", 10, s.workdir)
     bot.repeat_style(new)
-    assert new.options.sub_font == "Roboto" and new.options.facts and not new.options.cta_ref, new.options
+    assert new.options.sub_font == "Montserrat Black" and new.options.facts and not new.options.cta_ref, new.options
+
+    async def next_job():
+        await bot.handle_job(bot.queue.get_nowait())
+        bot.queue.task_done()
+
+    # правка после готового ролика: монтаж сам, без нового видео; правка во время монтажа ждёт его конца
+    bot.ai.available = lambda: False
+    s = bot.sessions[2]
+    out = await say(2, "замени Маша на Магжан")
+    assert s.busy and bot.queue.qsize() == 1 and ("Маша", "Магжан") in s.options.replacements, out
+    out = await say(2, "субтитры больше")
+    assert s.pending == ["субтитры больше"] and "Записал" in out[0][1].text, out
+    size = s.options.sub_size
+    await next_job()
+    assert not s.pending and s.busy and s.options.sub_size != size and bot.queue.qsize() == 1, s
+    await next_job()
+    assert not s.busy and bot.queue.empty()
+
+    # бот перезапустился и стёр диск: правка сама скачивает исходник и присланные файлы
+    files, photo = dict(s.files), s.options.cta_ref
+    assert photo in files, files
+    bot.shutil.rmtree(s.workdir)
+    bot.sessions.clear()
+    out = await say(2, "вместо Алмата напиши Алматы")
+    back = bot.sessions[2]
+    assert back is not s and back.busy and back.has_result and back.options.sub_font == "Montserrat Black", out
+    assert ("Маша", "Магжан") in back.options.replacements and len(back.options.replacements) == 2, back.options.replacements
+    await next_job()
+    assert (back.workdir / "input.mp4").exists() and Path(photo).exists() and not back.busy
+
+    # монтаж упал: кнопка повторяет его без нового видео
+    ok_process, bot.editor.process = bot.editor.process, lambda *a: 1 / 0
+    sent.clear()
+    await say(2, "субтитры меньше")
+    await next_job()
+    assert any(n == "SendMessage" and m.reply_markup == bot.RETRY for n, m in sent), sent
+    bot.editor.process = ok_process
+    await press(2, "retry")
+    assert back.busy
+    await next_job()
+    assert not back.busy
+    await press(2, "cancel")
+    assert db.load_session(2) is None and bot.current(2) is None
 
     # человек заблокировал бота: очередь живёт дальше, попытка вернулась
     async def blocked(*a, **k):
@@ -205,7 +248,7 @@ async def main():
             raise AssertionError(url)
         except ValueError:
             pass
-    bot.shutil.rmtree(s.workdir)
+    bot.shutil.rmtree(s.workdir, ignore_errors=True)
 
     # склейка: второе видео до монтажа доклеивается к первому, монтаж получает одно видео
     await say(7, video=Video(file_id="A", file_unique_id="a", width=1, height=1, duration=2))

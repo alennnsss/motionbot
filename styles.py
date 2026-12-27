@@ -5,20 +5,21 @@ FONTS = [
     ("Montserrat", "MB Montserrat", "Montserrat.ttf"),
     ("Montserrat Medium", "MB Montserrat Medium", "MontserratMedium.ttf"),
     ("Montserrat Light", "MB Montserrat Light", "MontserratLight.ttf"),
-    ("Roboto", "MB Roboto", "Roboto.ttf"),
-    ("Open Sans", "MB Open Sans", "OpenSans.ttf"),
-    ("Rubik", "MB Rubik", "Rubik.ttf"),
-    ("Oswald", "MB Oswald", "Oswald.ttf"),
-    ("Golos", "MB Golos", "Golos.ttf"),
-    ("Exo 2", "MB Exo 2", "Exo2.ttf"),
-    ("Comfortaa", "MB Comfortaa", "Comfortaa.ttf"),
-    ("Playfair", "MB Playfair", "Playfair.ttf"),
-    ("Caveat", "MB Caveat", "Caveat.ttf"),
-    ("Lobster", "MB Lobster", "Lobster.ttf"),
-    ("Pacifico", "MB Pacifico", "Pacifico.ttf"),
     ("Montserrat Black", "MB Montserrat Black", "MontserratBlack.ttf"),
-    ("Playfair Italic", "MB Playfair Italic", "PlayfairItalic.ttf"),
+    ("Inter Tight", "MB Inter Tight", "InterTight.ttf"),
+    ("Inter Tight Light", "MB Inter Tight Light", "InterTightLight.ttf"),
+    ("Inter Tight Black", "MB Inter Tight Black", "InterTightBlack.ttf"),
+    ("Onest", "MB Onest", "Onest.ttf"),
+    ("Golos", "MB Golos", "Golos.ttf"),
+    ("Geologica", "MB Geologica", "Geologica.ttf"),
+    ("Oswald", "MB Oswald", "Oswald.ttf"),
+    ("Roboto Condensed Black", "MB Roboto Condensed Black", "RobotoCondensedBlack.ttf"),
+    ("Tektur", "MB Tektur", "Tektur.ttf"),
+    ("Lora Italic", "MB Lora Italic", "LoraItalic.ttf"),
+    ("Cormorant Italic", "MB Cormorant Italic", "CormorantItalic.ttf"),
+    ("Caveat", "MB Caveat", "Caveat.ttf"),
 ]
+BOLD = {"MB Montserrat", "MB Golos", "MB Oswald", "MB Caveat"}  # файлы с жирностью Bold; остальным синтетический bold портит буквы
 
 # (название, ключ, цвет #RRGGBB)
 COLORS = [

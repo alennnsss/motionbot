@@ -48,9 +48,9 @@ assert plan["broll"] == [[0, "full", "house"], [3, "top", "plan"]], plan  # 17.5
 assert plan["cards"] == [[1, "1947"]], plan
 assert ai.clean_plan("not a dict", sents) == {"broll": [], "cards": []}
 # автомонтаж: мусор от ИИ отбрасывается, слайд без своего текста не ставится
-got = ai.clean_auto({"settings": {"sub_preset": "impact", "aspect": "4:5", "max_len": 45, "cta": True, "music": "да",
+got = ai.clean_auto({"settings": {"sub_preset": "pop", "aspect": "4:5", "max_len": 45, "cta": True, "music": "да",
                                   "color_preset": ["warm"], "bot_token": "x"}}, EditOptions())
-assert got == {**bot.subs.PRESETS["impact"][1], "aspect": "4:5"}, got
+assert got == {**bot.subs.PRESETS["pop"][1], "aspect": "4:5"}, got
 assert ai.clean_auto({"settings": "junk"}, EditOptions()) == {}
 assert ai.clean_auto({"settings": {"cta": True, "cta_text": "Пишите в директ"}}, EditOptions())["cta"] is True
 # вжухи: не на первой фразе, не чаще раза в 4 сек, только существующие фразы и звуки
@@ -158,11 +158,11 @@ for name, (_, preset) in bot.subs.PRESETS.items():
         with tempfile.TemporaryDirectory() as tmp:
             bot.subs.write_ass(Path(tmp, "s.ass"), lines, o, 720, 1280, {(0, 0): "joy"})
             events = [l for l in Path(tmp, "s.ass").read_text(encoding="utf-8").splitlines() if l.startswith("Dialogue")]
-        assert len(events) == 4, (name, events)
+        assert len({line.split("}")[-1] for line in events}) == 4, (name, events)  # у «жирнеет» на слово по 2-3 события
         for line in events:
             x, y = map(int, re.search(r"\\(?:pos|move)\((\d+),(\d+)", line).groups())
             assert 0 < x < 720 and 0 < y < 1280, (name, line)
-        assert "\\1a&H80&" not in events[0], (name, events[0])
+        assert "\\1a&H90&" not in events[0], (name, events[0])
 # факт: внутри кадра, события идут без дыр и не позже конца, шкала — только у процентов
 for fact in ("70% выручки", "Harvard Mark II", "Министерство здравоохранения РК", "12 500 ₸"):
     events, bottom = bot.subs.fact_events(1, 1.9, fact, "пояснение из сказанного", bot.editor.slides.count_frames(fact), "MB Montserrat", "&H00FFFFFF", 720, 1280)
@@ -190,6 +190,22 @@ edits.apply_edits("субтитры на английском", o)
 assert o.sub_lang == "en"
 edits.apply_edits("субтитры без перевода", o)
 assert o.sub_lang == ""
+# ИИ исправляет ослышки, но не переписывает речь
+assert ai._misheard("Магжон", "Магжан", "") and ai._misheard("Чат Джи Пи Ти", "ChatGPT", "") and ai._misheard("Маша", "Магжан", "Магжан")
+assert not ai._misheard("инженеры", "исследователи", "")
+# правка словами: замена слова, вариант титра, настройки не путаются со словами субтитров
+for text, want in (("замени Маша на Магжан", ("Маша", "Магжан")), ("вместо Алмата напиши Алматы", ("Алмата", "Алматы")),
+                   ("не Маша, а Магжан", ("Маша", "Магжан")), ("исправь «музыка» на «муза»", ("музыка", "муза")),
+                   ("поменяй музыку на другую", None), ("измени цвет субтитров на красный", None)):
+    assert edits.word_fix(text) == want, (text, edits.word_fix(text))
+for text, field, want in (("слайд стиль 3", "cta_style", "split"), ("заголовок: маркер", "hook_style", "marker"),
+                          ("заголовок: Маркер для доски", "hook_text", "Маркер для доски"), ("финал: Звони", "cta_text", "Звони")):
+    o = EditOptions()
+    edits.apply_edits(text, o)
+    assert getattr(o, field) == want and (o.hook or o.cta), (text, o)
+o = EditOptions(hook_style="cover")
+edits.apply_edits("другой стиль заголовка", o)
+assert o.hook_style in bot.titles.INTROS and o.hook_style != "cover"
 lines = subs.retime([[[0.0, 0.5, "Привет"], [0.5, 2.0, "друзья!"]]], ["Hello friends!"])
 assert [w[2] for w in lines[0]] == ["Hello", "friends!"] and lines[0][0][0] == 0.0 and abs(lines[0][-1][1] - 2.0) < 1e-9
 print("ok: импорт, меню, правки, проверка ответов ИИ, образцы плана, поиск фото с проверкой, кадр по человеку")

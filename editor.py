@@ -14,6 +14,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from PIL import Image
+
 import ai
 import bgswap
 import photos as photo_search
@@ -21,6 +23,7 @@ import slides
 import styles
 import subs
 import terms
+import titles
 from config import (ASR_ENGINE, BASE_DIR, FFMPEG, CPU_THREADS, FFPROBE, FONTS_DIR, GIGAAM_MODEL, GIGAAM_REVISION, MUSIC_DIR,
                     SFX_DIR, WHISPER_MODEL)
 
@@ -30,12 +33,6 @@ log = logging.getLogger("motionbot.editor")
 SIZES = {"9:16": (720, 1280), "1:1": (720, 720), "4:5": (720, 900)}
 ASPECTS = ["9:16", "1:1", "4:5", "orig"]
 LENGTHS = [0, 60, 30, 15]  # 0 = не обрезать
-
-# Субтитры. Цвета в формате ASS: &H00BBGGRR
-# цвета и шрифты субтитров — в styles.py
-SUB_SIZES = {"S": 11, "M": 14, "L": 18, "XL": 22}
-# (Alignment, MarginV). ffmpeg для .srt берёт старую нумерацию SSA: 2 = низ, 10 = центр, 6 = верх
-SUB_POSITIONS = {"bottom": (2, 45), "center": (10, 0), "top": (6, 45)}
 
 COLOR_PRESETS = {
     "bright": "eq=contrast=1.08:saturation=1.3:brightness=0.02,unsharp=5:5:0.5",
@@ -67,16 +64,17 @@ class EditOptions:
     sub_lang: str = ""  # перевод субтитров: "" = на языке речи, "ru" / "kk" / "en"
     # настройки субтитров
     sub_color: str = "white"  # ключ из styles.COLORS или свой цвет "#RRGGBB"
-    sub_font: str = "Montserrat Medium"
+    sub_font: str = "Inter Tight"
     sub_size: str = "M"
     sub_pos: str = "bottom"
     sub_style: str = "outline"  # outline / caps
     sub_words: int = 4
-    sub_anim: str = "focus"  # subs.ANIMATIONS
-    sub_hl_color: str = "#6E8BFF"  # цвет подсветки текущего и ключевых слов
+    sub_anim: str = "clean"  # subs.ANIMATIONS
+    sub_hl_color: str = "#FFD24A"  # цвет подсветки слов, он же акцент заголовка и финала
     sub_keywords: bool = False  # ИИ выделяет ключевые слова цветом
     sub_emotions: bool = True  # ИИ находит эмоциональные слова, они анимируются по эмоции (subs.EMOTIONS)
-    replacements: list = field(default_factory=list)  # [(было, стало)] — исправления слов в субтитрах
+    replacements: list = field(default_factory=list)  # [(было, стало)] — исправления слов в субтитрах, заголовке и финале
+    asked_fixes: list = field(default_factory=list)  # исправления из последней правки: не нашли слово — скажем об этом
     # музыка
     music_track: str = "random"  # имя файла из music/, "random", "ai" или "custom"
     music_volume: str = "mid"
@@ -100,14 +98,16 @@ class EditOptions:
     term_images: bool = False  # сам показывать картинку, когда звучит «C++», «Python», «Алматы»...
     # фишки
     remove_fillers: bool = False  # вырезать «э-э», «ну», «короче»
-    hook: bool = False  # заголовок на первые 2.5 сек
+    hook: bool = False  # заголовок в первые секунды
     hook_text: str = ""  # пусто = придумает ИИ или возьмём первую фразу
-    intro_ref: str = ""  # картинка-пример: вместо плашки с заголовком — слайд на весь экран в таком же стиле
+    hook_style: str = "auto"  # titles.INTROS; "auto" = по тексту, после монтажа здесь выбранный вариант
+    intro_ref: str = ""  # картинка-пример: вместо готового варианта — слайд на весь экран в таком же стиле
     audio_clean: bool = False  # шумоподавление и выравнивание громкости
     ai_plan: bool = False  # ИИ сам ставит перебивки по смыслу речи
     facts: bool = False  # дата, цена, важное название звучат — появляются крупно над человеком, с анимацией
     cta: bool = False  # завершающий слайд
     cta_text: str = ""  # пусто = придумает ИИ
+    cta_style: str = "auto"  # titles.OUTROS
     cta_bg: str = "black"
     cta_ref: str = ""  # картинка-пример финального слайда
     logo_file: str = ""  # логотип клиента на финальном слайде
@@ -270,9 +270,10 @@ def pick_music(opt: EditOptions) -> Path | None:
         return Path(opt.custom_music) if opt.custom_music and Path(opt.custom_music).exists() else None
     tracks = music_tracks()
     chosen = [t for t in tracks if t.name == opt.music_track]
-    if chosen:
-        return chosen[0]
-    return random.choice(tracks) if tracks else None
+    if not chosen and tracks:
+        chosen = [random.choice(tracks)]
+        opt.music_track = chosen[0].name  # закрепляем: после правки слова музыка не должна меняться
+    return chosen[0] if chosen else None
 
 
 def sfx_tracks(kind: str = "whoosh") -> list[Path]:
@@ -282,7 +283,11 @@ def sfx_tracks(kind: str = "whoosh") -> list[Path]:
 def pick_sfx(opt: EditOptions, ai_sound: str | None = None) -> Path | None:
     tracks = sfx_tracks()
     chosen = [t for t in tracks if t.name == (ai_sound or opt.sfx_track)]
-    return chosen[0] if chosen else (random.choice(tracks) if tracks else None)
+    if not chosen and tracks:
+        chosen = [random.choice(tracks)]
+        if opt.sfx_track == "random":  # закрепляем, как и музыку; "ai" выберет сам в следующий раз
+            opt.sfx_track = chosen[0].name
+    return chosen[0] if chosen else None
 
 
 @functools.lru_cache(maxsize=64)
@@ -379,16 +384,17 @@ def find_spoken(phrase: str, words: list, start: float) -> float | None:
     return None
 
 
-def overlay_slots(keywords: list[str], length: float, start: float, words: list | None, show: float = 2.5):
+def overlay_slots(keywords: list[str], length: float, start: float, words: list | None, show: float = 2.5,
+                  after: float = 0.0):
     """Когда показывать каждое фото поверх видео: в момент, когда звучит ключевое слово, иначе равномерно.
-    Слоты не накладываются: следующее фото убирает прошлое, если то уже повисело, или ждёт его конца."""
+    after — пока идёт заголовок, фото не ставим. Слоты не накладываются: следующее фото убирает прошлое, если то уже повисело, или ждёт его конца."""
     n = len(keywords)
     show = min(show, length / max(n, 1) * 0.8)
     begins = []
     for i, kw in enumerate(keywords):
         hit = find_spoken(kw, words, start) if kw and words else None
         a = (i + 0.5) * length / n - show / 2 if hit is None else hit
-        begins.append(max(0.0, min(a, length - show)))
+        begins.append(max(min(after, length - 1), min(a, length - show)))
     slots, last = [(0.0, 0.0)] * n, None
     for i in sorted(range(n), key=lambda i: begins[i]):
         a = begins[i]
@@ -588,8 +594,7 @@ def clean_text(text: str, replacements: list) -> str:
     """Текст речи без слов-паразитов и с исправлениями слов (для заголовка и описания)."""
     words = [w for w in text.split() if not FILLERS.match(w.strip(" .,!?…").lower())]
     text = " ".join(words)
-    for old, new in replacements:
-        text = re.sub(re.escape(old), new, text, flags=re.IGNORECASE)
+    text = subs.fix_text(text, replacements)
     return text[:1].upper() + text[1:]
 
 
@@ -747,7 +752,7 @@ def ai_whooshes(workdir: Path, sents: list[dict], start: float, on_step) -> tupl
     return plan["track"], [max(s["start"] - start - 0.08, 0) for s in sents if s["i"] in plan["phrases"]]
 
 
-INTRO_SEC = 2.2  # слайд закрывает начало, голос уже звучит: пустая заставка без звука теряет зрителя
+INTRO_SEC = titles.INTRO_SEC  # заголовок идёт поверх начала, голос уже звучит: пустая заставка без звука теряет зрителя
 
 
 def fact_cards(words: list, workdir: Path, opt: EditOptions, start: float, end: float, use_ai: bool, on_step, notes: list):
@@ -852,54 +857,70 @@ def strip_emoji(text: str) -> str:
     return re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200d]", "", text).strip()
 
 
-def render_cta(workdir: Path, opt: EditOptions, W: int, H: int, fps: str, text: str, slide: Path | None = None) -> Path:
-    """Завершающий слайд на 3 секунды. slide — уже нарисованная картинка по примеру клиента."""
-    if slide:
-        out = workdir / "cta.mp4"
-        run([FFMPEG, "-y", "-loop", "1", "-framerate", fps, "-t", "3", "-i", slide.name,
-             "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "3",
-             "-vf", f"scale={W}:{H},setsar=1,fade=t=in:st=0:d=0.25,format=yuv420p", "-map", "0:v", "-map", "1:a",
-             "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-c:a", "aac", "-b:a", "128k", out.name], cwd=workdir)
+def frame_vf(opt: EditOptions, W: int, H: int, fit: tuple[int, int]) -> str:
+    """Исходник → кадр ролика: размер, размытый фон по краям, цвет. Без него кадры для титров не совпали бы с видео."""
+    if opt.aspect in SIZES:
+        # видео по центру, сверху и снизу — размытая копия (вместо чёрных полос)
+        vf = (f"split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=20:5[bg];"
+              f"[b]scale={fit[0]}:{fit[1]}[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2")
+    else:
+        vf = f"scale={W}:{H}"
+    return vf + ("," + COLOR_PRESETS.get(opt.color_preset, COLOR_PRESETS["bright"]) if opt.color else "")
+
+
+def title_frames(base: Path, workdir: Path, vf: str, start: float, length: float) -> list[Path]:
+    """Шесть кадров ролика без субтитров для заголовка и финала; последний — самый конец."""
+    key = hashlib.md5(f"{base}|{vf}|{start}|{length}".encode()).hexdigest()[:8]
+
+    def grab(i: int) -> Path:
+        out = workdir / f"still_{key}_{i}.png"
+        if not out.exists():
+            t = start + (length * (i + 0.5) / 6 if i < 5 else max(length - 0.12, 0))
+            run([FFMPEG, "-y", "-ss", f"{t:.3f}", "-i", str(base), "-vf", vf, "-frames:v", "1", str(out)])
         return out
-    k = H / 288
-    try:
-        bg = styles.to_hex(opt.cta_bg)
-        r, g, b = (int(bg[i:i + 2], 16) for i in (1, 3, 5))
-        text_col = "&H00111111" if 0.299 * r + 0.587 * g + 0.114 * b > 160 else "&H00FFFFFF"
-    except ValueError:
-        bg, text_col = "#111111", "&H00FFFFFF"
-    font = styles.FONT_NAMES.get(opt.sub_font, "MB Montserrat")
-    ass = workdir / "cta.ass"
-    text = strip_emoji(text).replace("{", "(").replace("}", ")")
-    ass.write_text(f"""[Script Info]
-ScriptType: v4.00+
-PlayResX: {W}
-PlayResY: {H}
-WrapStyle: 0
+    return [p for p in parallel(grab, range(6)) if p.exists()]
 
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: CTA,{font},{23 * k:.0f},{text_col},{text_col},&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,5,{int(16 * k)},{int(16 * k)},0,1
 
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-Dialogue: 0,0:00:00.00,0:00:03.00,CTA,,0,0,0,,{{\\fad(200,0)\\fscx70\\fscy70\\t(0,250,\\fscx100\\fscy100)}}{text}
-""", encoding="utf-8")
-    out = workdir / "cta.mp4"
-    fonts_dir = os.path.relpath(FONTS_DIR, workdir).replace("\\", "/")
-    logo = Path(opt.logo_file) if opt.logo_file and Path(opt.logo_file).exists() else None
-    text_vf = f"subtitles=cta.ass:fontsdir={fonts_dir},format=yuv420p"
-    logo_in, vf = [], f"[0:v]{text_vf}[v]"
-    if logo:  # лого над текстом: текст по центру, лого в верхней трети
-        lw = int(W * 0.4) // 2 * 2
-        logo_in = ["-loop", "1", "-i", str(logo.resolve())]  # loop: у одного кадра fade обнулил бы прозрачность навсегда
-        vf = (f"[2:v]scale={lw}:{int(H * 0.15)}:force_original_aspect_ratio=decrease,format=rgba,"
-              f"fade=t=in:st=0:d=0.3:alpha=1[lg];[0:v][lg]overlay=(W-w)/2:H*0.36-h,{text_vf}[v]")
-    run([FFMPEG, "-y", "-f", "lavfi", "-i", f"color=c={bg.replace('#', '0x')}:s={W}x{H}:r={fps}:d=3",
-         "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", *logo_in, "-t", "3",
-         "-filter_complex", vf, "-map", "[v]", "-map", "1:a", "-c:v", "libx264", "-preset", "veryfast",
-         "-crf", "24", "-c:a", "aac", "-b:a", "128k", out.name], cwd=workdir)
-    return out
+def title_photos(workdir: Path, opt: EditOptions, text: str, n: int, use_ai: bool, on_step) -> list[Path]:
+    """Фото для заголовка и финала: сначала присланные клиентом, потом поиск по смыслу текста."""
+    mine = [Path(p) for p, _ in opt.photo_files if Path(p).exists() and Path(p).suffix.lower() not in VIDEO_EXT]
+    if mine or not use_ai:
+        return mine[:n]
+    on_step("🖼 Ищу фото для титров...")
+    query = ai_cached(workdir, "title_photo", text, lambda: ai.photo_query(text), "")
+    folder = workdir / f"title_{hashlib.md5(query.encode()).hexdigest()[:8]}"
+    if query and len(list(folder.glob("web_*.jpg"))) < n:
+        try:
+            photo_search.search_photos(query, n, folder, pick=photo_pick(query, text))
+        except Exception as e:
+            log.warning("Фото для титров не нашлось: %s", e)
+    return sorted(folder.glob("web_*.jpg"))[:n]
+
+
+def pick_title(kind: dict, style: str, text: str, skip: tuple, workdir: Path, opt: EditOptions, use_ai: bool, on_step,
+               notes: list) -> tuple[str, list[Path]]:
+    """Вариант титра и фото к нему. Сами выбираем фото-вариант, только если фото нашлись."""
+    key = titles.pick(kind, style, text, skip)
+    if not kind[key][1]:
+        return key, []
+    found = title_photos(workdir, opt, text, kind[key][1], use_ai, on_step)
+    if not found and style == "auto":
+        return titles.pick(kind, style, text, (*skip, *(k for k, v in kind.items() if v[1]))), []
+    if not found:
+        notes.append(f"🖼 Для варианта «{kind[key][0]}» фото не нашлось, взял кадр из ролика. Пришли своё фото, и я его поставлю")
+    return key, found
+
+
+def title_clip(render, prefix: str, ext: str, key: str, scene: dict, photos: list[Path], frames: list[Path], logo: str,
+               workdir: Path) -> Path:
+    """Рисует титр один раз: при правке другого он берётся готовым."""
+    stamp = json.dumps([key, scene, *map(str, photos), *map(str, frames), logo], ensure_ascii=False)
+    out = workdir / f"{prefix}_{hashlib.md5(stamp.encode()).hexdigest()[:8]}{ext}"
+    if out.exists():
+        return out
+    open_all = lambda paths: [Image.open(p).convert("RGB") for p in paths]
+    logo_img = Image.open(logo).convert("RGBA") if logo and Path(logo).exists() else None
+    return render(key, titles.Scene(**scene, photos=open_all(photos), frames=open_all(frames), logo=logo_img), out)
 
 
 def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: None) -> tuple[Path, list[str]]:
@@ -977,6 +998,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
             if done:
                 lines = subs.retime(lines, done)
                 notes.append(f"🌐 Субтитры переведены: {ai.LANGS[opt.sub_lang]}")
+                subs.apply_word_fixes(lines, opt.replacements)  # клиент правит то, что видит, — слова перевода
             else:
                 notes.append("🌐 Субтитры не переведены: ИИ не ответил, оставил язык речи")
     if lines and (opt.sub_keywords or opt.sub_emotions):
@@ -1008,12 +1030,16 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
             text = "".join(w[2] for w in words if start <= w[0] < end)
             if use_ai:
                 on_step("🤖 Придумываю заголовок...")
-                hook_text = ai_cached(workdir, "hook", text, lambda: ai.hook_title(text), "")
+                try:
+                    hook_text = ai.hook_title(text)  # без кэша: пустой текст у готового ролика значит «придумай другой»
+                except Exception as e:
+                    log.warning("ИИ не придумал заголовок: %s", e)
             if not hook_text:  # без ИИ — первая фраза, без слов-паразитов и с исправлениями
                 hook_text = " ".join(clean_text(text, opt.replacements).split()[:6])
+        opt.hook_text = hook_text = strip_emoji(subs.fix_text(hook_text, opt.replacements))  # при правках заголовок не меняется
         if hook_text:
             notes.append(f"🪝 Заголовок: {hook_text}")
-    intro = (ref_slide("intro", opt.intro_ref, strip_emoji(hook_text), workdir, W, H, base, start + length / 3, use_ai, on_step, notes)
+    intro = (ref_slide("intro", opt.intro_ref, hook_text, workdir, W, H, base, start + length / 3, use_ai, on_step, notes)
              if opt.intro_ref and hook_text else None)
     cta_text = strip_emoji(opt.cta_text)
     if opt.cta and not cta_text:
@@ -1021,11 +1047,20 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         if use_ai and text:
             cta_text = strip_emoji(ai_cached(workdir, "cta", text, lambda: ai.cta_title(text), ""))
         cta_text = cta_text or "Подписывайся, дальше ещё интереснее"
+    cta_text = subs.fix_text(cta_text, opt.replacements)
     cta_slide = (ref_slide("cta", opt.cta_ref, cta_text, workdir, W, H, base, start + length / 2, use_ai, on_step, notes)
                  if opt.cta and opt.cta_ref else None)
     plan_media, cards = ai_plan(workdir, opt, words, start, end, use_ai, on_step, notes, base)
     if opt.facts:  # свои карточки полнее, чем 1-3 из плана перебивок
         cards = fact_cards(words, workdir, opt, start, end, use_ai, on_step, notes)
+    cards = [(a, b, subs.fix_text(text, opt.replacements), subs.fix_text(note, opt.replacements)) for a, b, text, note in cards]
+    if opt.asked_fixes:  # слова нет ни в речи, ни в титрах — говорим, а не молча отдаём тот же ролик
+        text = " ".join([*(w[2].strip() for w in words or [] if start <= w[0] < end), *(w[2] for ln in lines for w in ln),
+                         hook_text, cta_text, *(c[2] for c in cards)]).lower()
+        said = lambda w: re.search(rf"(?<!\w){re.escape(w.lower())}{'\\w{0,3}' if len(w) >= 4 else ''}(?!\w)", text)  # как в subs.apply_word_fixes
+        for old, new in opt.asked_fixes:
+            if not said(old) and not said(new):
+                notes.insert(0, f"⚠️ Слова «{old}» в ролике нет. Напиши его так, как оно стоит в субтитрах")
     # --- фото ---
     if opt.photos and opt.photo_source == "auto" and not opt.photo_files:
         auto_photos(base, workdir, opt, on_step, notes, audio)
@@ -1056,6 +1091,30 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     if photos:
         names = {"behind": "за человеком", "full": "на весь экран", "top": "сверху", "card": "карточкой"}
         notes.append(f"🖼 Фото: {len(photos)} шт. ({', '.join(dict.fromkeys(names.get(x, x) for x in layouts))})")
+
+    # --- заголовок и финальный слайд (titles.py) ---
+    look, accent, stills = frame_vf(opt, W, H, fit), titles.color(opt.sub_hl_color, "#FFD24A"), []
+    hook_key, hook_photos, outro = "", [], None
+    if (hook_text and not intro) or opt.cta:
+        stills = title_frames(base, workdir, look, start, length)
+    if hook_text and not intro:
+        no_mask = fit[1] < H * 0.9 or not bgswap.MODEL.exists()  # видео полосой: текст за человеком окажется на размытом фоне
+        hook_key, hook_photos = pick_title(titles.INTROS, opt.hook_style, hook_text, ("behind",) if no_mask else (), workdir, opt,
+                                           use_ai, on_step, notes)
+        opt.hook_style = hook_key
+    if opt.cta:
+        on_step("🏁 Рисую финальный слайд...")
+        if cta_slide:
+            outro = cta_slide
+        else:
+            key, found = pick_title(titles.OUTROS, opt.cta_style, cta_text, (), workdir, opt, use_ai, on_step, notes)
+            opt.cta_style = key
+            outro = title_clip(titles.outro, "outro", ".mp4", key, dict(W=W, H=H, text=cta_text, accent=accent,
+                                                                        bg=titles.color(opt.cta_bg, "#111111")),
+                               found, stills, opt.logo_file, workdir)
+            notes.append(f"🏁 Финальный слайд: {titles.OUTROS[key][0].lower()}")
+    total = length + (titles.OUTRO_SEC if opt.cta else 0)
+    hook_end = min(INTRO_SEC, length) if hook_text else 0
 
     if use_ai and opt.music and opt.music_track == "ai":
         ai_music(base, workdir, opt, phrases(words, start, end), on_step)
@@ -1088,19 +1147,21 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
 
     overlays, media = [], []  # (готовая картинка, начало, конец, раскладка) и (видео/перебивка, раскладка, начало, конец)
     show = {"background": 4.0, "mix": 3.0}.get(opt.photo_mode, 2.5)
-    for p, layout, (a, b) in zip(photos, layouts, overlay_slots(photo_keys, length, start, words, show)):
+    for p, layout, (a, b) in zip(photos, layouts, overlay_slots(photo_keys, length, start, words, show, hook_end)):
         if p.suffix.lower() in VIDEO_EXT:  # видео клиента — перебивкой в той же раскладке, что и фото
             media.append((p, layout, a, b))
         else:
             overlays.append((card_for(p, workdir, W, H, layout, ""), a, b, layout))
     if opt.term_images:
         overlays = term_overlays(words or [], workdir, opt, W, H, start, length, overlays, on_step, notes, use_ai, cards)
+    if hook_end:  # заголовок и картинка одновременно спорят за внимание: картинка ждёт его конца
+        overlays = [(card, max(a, hook_end), b, lay) for card, a, b, lay in overlays if b - max(a, hook_end) >= 0.8]
+        plan_media = [(p, lay, max(a, hook_end), b) for p, lay, a, b in plan_media if b - max(a, hook_end) >= 0.8]
     busy = [(a, b) for _, a, b, _ in overlays] + [(m[2], m[3]) for m in media]
     media += [m for m in plan_media if not any(a < m[3] and m[2] < b for a, b in busy)]  # перебивки ИИ — без наложений
 
     # карточки с датами — не под заголовком и не поверх другой картинки сверху (поверх фото на весь экран можно)
     taken = [(a, b) for _, a, b, lay in overlays if lay != "full"] + [(m[2], m[3]) for m in media if m[1] != "full"]
-    hook_end = (INTRO_SEC if intro else 2.5) if hook_text else 0
     facts = []
     for a, b, text, note in cards:
         a = max(a, hook_end)  # дата прозвучала под заголовком — покажем сразу после него
@@ -1111,16 +1172,17 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
             taken.append((a, b))
     if opt.facts and facts:
         notes.append(f"🗓 Даты и названия: {len(facts)}")
-    use_ass, shades = bool(lines or facts or (hook_text and not intro)), []
+    use_ass, shades = bool(lines or facts), []
     if use_ass:
         if not has_subtitles_filter():
             raise RuntimeError("В ffmpeg нет фильтра subtitles (нужен libass). На macOS: brew install ffmpeg-full")
-        bottoms = subs.write_ass(workdir / "subs.ass", lines, opt, W, H, keywords, "" if intro else hook_text, facts=facts)
+        bottoms = subs.write_ass(workdir / "subs.ass", lines, opt, W, H, keywords, facts,
+                                 skip_until=0 if opt.sub_pos == "bottom" else hook_end)
         shades = [slides.fact_shade(workdir / f"fact_{i}.png", W, y) for i, y in enumerate(bottoms)]
 
     # человек поверх фото «за человеком» и карточек: фото не закрывают лицо
     matte = [(a, b) for _, a, b, lay in overlays if lay in ("behind", "card")] + \
-            [(m[2], m[3]) for m in media if m[1] == "behind"]
+            [(m[2], m[3]) for m in media if m[1] == "behind"] + ([(0.0, hook_end)] if hook_key == "behind" else [])
     mask_idx = None
     if matte:
         key = hashlib.md5(json.dumps([str(base), fit, start, length, matte]).encode()).hexdigest()[:8]
@@ -1133,11 +1195,24 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         inputs += ["-i", str(mask.resolve())]  # уже вырезан нужный кусок
         mask_idx, n_inputs = n_inputs, n_inputs + 1
 
+    if hook_key:
+        on_step("🪝 Рисую заголовок...")
+        scene = dict(W=W, H=H, text=hook_text, accent=accent)
+        if hook_key == "behind":
+            head = bgswap.head_top(mask, hook_end / 2)
+            if head is None:  # человека в начале нет — прятать текст не за кого
+                hook_key = "big_type"
+            else:
+                scene["head"] = ((H - fit[1]) / 2 + head * fit[1]) / H
+        intro = title_clip(titles.intro, "intro", ".mkv", hook_key, scene, hook_photos, stills, opt.logo_file, workdir)
+        notes[:] = [f"{n} ({titles.INTROS[hook_key][0].lower()})" if n.startswith("🪝") else n for n in notes]
+
     # картинка приходит в ffmpeg только на время своего показа (быстрее, чем крутить её весь ролик)
     overlay_inputs = [(add_image(card, b - a + 0.1), a, b, lay) for card, a, b, lay in overlays]
     media_inputs = [add_image(m[0]) for m in media]
     fact_inputs = [add_image(path, f[1] - f[0] + 0.1) for path, f in zip(shades, facts)]
-    intro_input = add_image(intro, INTRO_SEC + 0.1) if intro else None
+    intro_input = add_image(intro, INTRO_SEC + (0 if hook_key else 0.1)) if intro else None
+    outro_input = add_image(outro, titles.OUTRO_SEC) if outro else None
     music_idx = None
     if music:
         inputs += ["-stream_loop", "-1", "-i", str(music.resolve())]
@@ -1153,7 +1228,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     shown = [a for a, _ in busy] + [m[2] for m in media if (m[2], m[3]) not in busy]
     shown += [t for t in accents if all(abs(t - a) > 1.5 for a in shown)]  # не два вжуха подряд
     for path, times, k in ((whoosh, sorted(shown), 1),
-                           (pop, ([0.0] if hook_text else []) + [f[0] for f in facts], 0.6)):
+                           (pop, ([0.0] if hook_text else []) + [f[0] for f in facts] + ([length] if opt.cta else []), 0.6)):
         if path and times:
             peak = sfx_peak(path)  # звук бьёт сильнее всего в момент появления, а не раньше
             inputs += ["-i", str(path.resolve())]
@@ -1163,18 +1238,9 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         notes.append(f"🔊 Звуковые эффекты: {sum(len(s[2]) for s in sfx)}")
 
     # --- видео ---
-    if opt.aspect in SIZES:
-        # видео по центру, сверху и снизу — размытая копия (вместо чёрных полос)
-        vf = (f"[{vid}:v]fps={bgswap.FPS},split[a][b];"
-              f"[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=20:5[bg];"
-              f"[b]scale={fit[0]}:{fit[1]}[fg];"
-              f"[bg][fg]overlay=(W-w)/2:(H-h)/2")
-    else:
-        vf = f"[{vid}:v]fps={bgswap.FPS},scale={W}:{H}"
-    if opt.color:
-        vf += "," + COLOR_PRESETS.get(opt.color_preset, COLOR_PRESETS["bright"])
+    vf = f"[{vid}:v]fps={bgswap.FPS},{look}"
     last = None
-    if overlay_inputs or media_inputs or fact_inputs or mask_idx is not None:
+    if overlay_inputs or media_inputs or fact_inputs or intro_input is not None or mask_idx is not None:
         vf += "[base]"
         last = "base"
     if mask_idx is not None:  # копия кадра, где видно только человека
@@ -1226,10 +1292,27 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
                    f"fade=t=in:st={a:.2f}:d=0.25:alpha=1,fade=t=out:st={max(b - 0.2, a):.2f}:d=0.2:alpha=1[p{tag}];"
                    f"[{last}][p{tag}]overlay=(W-w)/2:'H*0.05-max(0,1-(t-{a:.2f})/0.25)*50':{on}[o{tag}]")
         last = f"o{tag}"
+
+    def with_intro(last: str) -> tuple[str, str]:
+        """Заголовок: titles рисует его с прозрачностью и уводит с кадра сам, слайд по примеру клиента растворяем тут."""
+        fade = "" if hook_key else f",fade=t=out:st={INTRO_SEC - 0.25:.2f}:d=0.25:alpha=1"
+        return (f";[{intro_input}:v]scale={W}:{H},setsar=1,format=yuva420p{fade}[intro];"
+                f"[{last}][intro]overlay=0:0:eof_action=pass:enable='lt(t,{INTRO_SEC})'[oi]"), "oi"
+
+    if hook_key == "behind":
+        graph, last = with_intro(last)
+        vf += graph
     if mask_idx is not None:
         on = "+".join(f"between(t,{a:.2f},{b:.2f})" for a, b in matte)
         vf += f";[{last}][person]overlay=0:0:enable='{on}'[pm]"
         last = "pm"
+    if hook_key == "photo_split":
+        graph, last = speaker_down(last, "hook", f"enable='lt(t,{INTRO_SEC - 0.2})'")
+        vf += graph
+    cover = intro_input is not None and (not hook_key or hook_key in titles.FULL_SCREEN)  # закрывает и субтитры
+    if intro_input is not None and not cover and hook_key != "behind":
+        graph, last = with_intro(last)
+        vf += graph
     for j, (idx, (a, b, *_)) in enumerate(zip(fact_inputs, facts)):  # поверх человека: текст должен читаться целиком
         vf += (f";[{idx}:v]setpts=PTS-STARTPTS+{a:.2f}/TB,format=rgba,fade=t=in:st={a:.2f}:d=0.25:alpha=1,"
                f"fade=t=out:st={max(b - 0.25, a):.2f}:d=0.25:alpha=1[f{j}];"
@@ -1240,17 +1323,21 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     if use_ass:
         fonts_dir = os.path.relpath(FONTS_DIR, workdir).replace("\\", "/")  # относительный путь: без проблем с C: на Windows
         vf += f",subtitles=subs.ass:fontsdir={fonts_dir}"
-    if intro_input is not None:  # после субтитров: слайд закрывает весь кадр
-        vf += (f"[under];[{intro_input}:v]scale={W}:{H},setsar=1,format=rgba,"
-               f"fade=t=out:st={INTRO_SEC - 0.25:.2f}:d=0.25:alpha=1[intro];"
-               f"[under][intro]overlay=0:0:enable='lt(t,{INTRO_SEC})'")
+    if cover:
+        graph, last = with_intro("under")
+        vf += f"[under]{graph};[{last}]null"
+    vf += ",setsar=1,format=yuv420p"
+    if outro_input is not None:  # в том же проходе: второе сжатие портило картинку и занимало столько же времени
+        still = "" if outro.suffix.lower() in VIDEO_EXT else "fade=t=in:st=0:d=0.25,"
+        vf += (f",trim=duration={length:.3f},setpts=PTS-STARTPTS[vm];[{outro_input}:v]fps={bgswap.FPS},scale={W}:{H},{still}"
+               f"setsar=1,format=yuv420p,setpts=PTS-STARTPTS[vo];[vm][vo]concat=n=2:v=1:a=0")
     if opt.fades:
-        vf += f",fade=t=in:st=0:d=0.5,fade=t=out:st={max(length - 0.5, 0):.2f}:d=0.5"
-    vf += ",setsar=1,format=yuv420p[v]"
+        vf += f"{',' if outro_input is None else '[va];[va]'}fade=t=in:st=0:d=0.5,fade=t=out:st={max(total - 0.5, 0):.2f}:d=0.5"
+    vf += "[v]"
 
     # --- звук ---
     af, a_out = "", "amain" if sfx else "aout"
-    music_fx = f"afade=t=in:st=0:d=0.5,afade=t=out:st={max(length - 1.5, 0):.2f}:d=1.5"
+    music_fx = f"afade=t=in:st=0:d=0.5,afade=t=out:st={max(total - 1.5, 0):.2f}:d=1.5"  # музыка идёт и под финальным слайдом
     if audio:
         af = f"[{aud}:a]anull"
         if opt.audio_clean:
@@ -1258,6 +1345,8 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
             notes.append("🎙 Звук очищен и выровнен")
         if opt.fades:
             af += f",afade=t=in:st=0:d=0.5,afade=t=out:st={max(length - 0.5, 0):.2f}:d=0.5"
+        if opt.cta:
+            af += ",apad"  # после речи — тишина до конца финального слайда
         if music:
             vol = MUSIC_VOLUME.get(opt.music_volume, 0.15) * 1.8  # громче, но приглушается, когда говорят
             af += (f",asplit[voice][side];[{music_idx}:a]volume={vol},{music_fx}[m];"
@@ -1268,7 +1357,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         vol = MUSIC_VOLUME.get(opt.music_volume, 0.15) * 4
         af = f"[{music_idx}:a]volume={vol},{music_fx}[{a_out}]"
     else:
-        af = f"anullsrc=r=44100:cl=stereo,atrim=0:{length:.3f}[{a_out}]"  # тишина, чтобы склейка со слайдом работала
+        af = f"anullsrc=r=44100:cl=stereo,atrim=0:{total:.3f}[{a_out}]"
     if sfx:  # каждый эффект — копия звука со своей задержкой, всё смешивается с основной дорожкой
         labels = []
         for i, (idx, v, times) in enumerate(sfx):
@@ -1281,25 +1370,16 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     # звук — отдельным проходом: в общем графе его цепочка (loudnorm смотрит на секунды вперёд) заставляла ffmpeg
     # копить несжатые кадры видео, рендер съедал больше 1 ГБ
     mix = workdir / "mix.wav"
-    run([FFMPEG, "-y", *inputs, "-filter_complex", af, "-map", "[aout]", "-t", f"{length:.3f}",
+    run([FFMPEG, "-y", *inputs, "-filter_complex", af, "-map", "[aout]", "-t", f"{total:.3f}",
          "-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2", mix.name], cwd=workdir)
     out = workdir / "result.mp4"
-    main_out = workdir / ("main.mp4" if opt.cta else "result.mp4")
     cmd = [FFMPEG, "-y", *inputs, "-i", mix.name, "-filter_complex", vf, "-map", "[v]", "-map", f"{inputs.count('-i')}:a",
            "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
-           "-t", f"{length:.3f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-r", "30",
-           "-movflags", "+faststart", main_out.name]
+           "-t", f"{total:.3f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-r", "30",
+           "-movflags", "+faststart", out.name]
     log.info("ffmpeg: %s", " ".join(cmd))
     run(cmd, cwd=workdir)  # cwd нужен, чтобы фильтр subtitles нашёл subs.ass (на Windows иначе проблемы с путями)
 
-    if opt.cta:
-        on_step("🎬 Добавляю финальный слайд...")
-        cta = render_cta(workdir, opt, W, H, "30", cta_text, cta_slide)
-        run([FFMPEG, "-y", "-i", main_out.name, "-i", cta.name, "-filter_complex",
-             "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v][a]", "-map", "[v]", "-map", "[a]",
-             "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-c:a", "aac", "-b:a", "128k",
-             "-movflags", "+faststart", out.name], cwd=workdir)
-        notes.append("🎬 Финальный слайд")
     log.info("Готово: %s, отчёт: %s", out, notes)
     return out, notes
 

@@ -29,6 +29,12 @@ db.refund(1, rows[0]["charge"])
 assert db.get_user(1)["free_used"] == 0
 assert db.take_interrupted() == []  # второй перезапуск никого не предупреждает повторно
 
+# последний ролик помним SESSION_DAYS дней
+db.save_session(7, "{}")
+assert db.load_session(7) == "{}"
+db.conn.execute("UPDATE sessions SET saved = '2020-01-01T00:00:00'")
+assert db.load_session(7) is None
+
 # бесплатное видео: раз в FREE_DAYS дней
 from datetime import datetime, timedelta  # noqa: E402
 
