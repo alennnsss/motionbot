@@ -19,6 +19,7 @@ from PIL import Image
 
 import ai
 import bgswap
+import motion
 import photos as photo_search
 import slides
 import styles
@@ -103,6 +104,7 @@ class EditOptions:
     photo_style: str = "card"  # card = карточка сверху, top = верхняя половина кадра, full = на весь экран
     term_images: bool = False  # сам показывать картинку, когда звучит «C++», «Python», «Алматы»...
     # фишки
+    punch: bool = False  # смена крупности на каждой второй фразе: склейки после вырезанных пауз не «прыгают»
     remove_fillers: bool = False  # вырезать «э-э», «ну», «короче»
     hook: bool = False  # заголовок в первые секунды
     hook_text: str = ""  # пусто = придумает ИИ или возьмём первую фразу
@@ -567,20 +569,20 @@ def auto_photos(base: Path, workdir: Path, opt: EditOptions, on_step, notes: lis
     def said(word: str) -> str:  # фраза, в которой звучит слово: по ней ИИ сверяет смысл фото
         t = find_spoken(word, words, 0)
         return next((s["text"] for s in sents if t is not None and s["start"] - 0.1 <= t <= s["end"]), word)
-    found = parallel(lambda i: photo_search.search_photos(ideas[i][0], 1, workdir / "photos", 100 + i,
-                                                          pick=photo_pick(ideas[i][0], said(ideas[i][1]))), range(len(ideas)))
-    for (query, word), paths in zip(ideas, found):
-        for path in paths:
+    found = parallel(lambda i: photo_search.search_media(ideas[i][0], workdir / "photos", 100 + i,
+                                                         photo_pick(ideas[i][0], said(ideas[i][1]))), range(len(ideas)))
+    for (query, word), path in zip(ideas, found):
+        if path:
             opt.photo_files.append([str(path), word])
 
 
-def card_for(src: Path, workdir: Path, W: int, H: int, style: str, label: str) -> Path:
-    """Карточка из картинки (скруглённая, с подписью). Делаем один раз на каждую комбинацию."""
-    key = hashlib.md5(json.dumps([str(src), W, H, style, label]).encode()).hexdigest()[:10]
-    out = workdir / "cards" / f"{key}.png"
+def card_for(src: Path, workdir: Path, W: int, H: int, style: str, label: str, sec: float) -> Path:
+    """Картинка → живой клип (motion.clip). Делаем один раз на каждую комбинацию."""
+    key = hashlib.md5(json.dumps([str(src), W, H, style, label, round(sec, 1)]).encode()).hexdigest()[:10]
+    out = workdir / "cards" / f"{key}{'.mkv' if style == 'card' else '.mp4'}"
     if not out.exists():
         out.parent.mkdir(exist_ok=True)
-        photo_search.make_card(src, out, W, H, style, label)
+        motion.clip(src, out, W, H, style, label, round(sec, 1) + 0.3)  # запас: клип не должен начаться заново
     return out
 
 
@@ -615,12 +617,66 @@ def term_overlays(words: list, workdir: Path, opt: EditOptions, W: int, H: int, 
             log.warning("Картинка для «%s» не найдена: %s", query, e)
             path = None
         if path:
-            layout = opt.photo_style if opt.photo_mode == "overlay" else "card"
-            result.append((card_for(path, workdir, W, H, layout, label), a, b, layout))
+            layout = name_layout(path, opt)
+            result.append((card_for(path, workdir, W, H, layout, label, b - a), a, b, layout))
             shown.append(label)
     result.sort(key=lambda x: x[1])
     notes.append(f"🧠 Картинки к словам: {', '.join(shown)}" if shown else "🧠 Не нашёл, к каким словам показать картинки")
     return result
+
+
+def name_layout(path: Path, opt: EditOptions) -> str:
+    """Картинка с подписью — в верхней половине: на карточке голова закрывала бы и логотип, и слово. На весь экран — только
+    фото: под логотипом светлый фон, белые субтитры на нём не видны."""
+    with Image.open(path) as img:
+        return "full" if opt.photo_mode == "overlay" and opt.photo_style == "full" and not photo_search._is_logo(img) else "top"
+
+
+def name_overlays(names: list, workdir: Path, opt: EditOptions, W: int, H: int, hook_end: float, overlays: list, media: list,
+                  on_step, notes: list) -> list:
+    """Название из речи (C++, Алматы, iPhone) — живой картинкой с подписью, а не голым текстом. Картинки нет — не показываем
+    ничего: слово и так есть в субтитрах."""
+    taken = [(a, b) for _, a, b, _ in overlays] + [(m[2], m[3]) for m in media]
+    slots = []
+    for a, b, text, _, query in names:
+        a = max(a, hook_end)
+        if b - a >= 0.8 and not any(a < y + 0.1 and x < b + 0.1 for x, y in taken):
+            slots.append((a, b, strip_emoji(text), query))
+            taken.append((a, b))
+    on_step("🖼 Ищу картинки к названиям...")
+
+    def find(slot):
+        try:
+            return photo_search.term_image(slot[3], TERMS_CACHE, photo_pick(slot[3], slot[2], logo=True))
+        except Exception as e:
+            log.warning("Картинка для «%s» не найдена: %s", slot[3], e)
+    shown = []
+    for (a, b, text, _), path in zip(slots, parallel(find, slots)):
+        if path:
+            layout = name_layout(path, opt)
+            overlays.append((card_for(path, workdir, W, H, layout, text, b - a), a, b, layout))
+            shown.append(text)
+    if shown:
+        notes.append(f"🖼 Названия с картинкой: {', '.join(shown)}")
+    return sorted(overlays, key=lambda x: x[1])
+
+
+PUNCH = 1.1  # во сколько раз крупнее план на каждой второй фразе
+
+
+def punch_spans(sents: list[dict], start: float, length: float, matte: list, after: float) -> list[tuple[float, float]]:
+    """Когда план крупнее: каждая вторая фраза. Не во время вырезанного человека (маска посчитана для обычного плана)
+    и не под заголовком."""
+    spans = [(max(s["start"] - start, 0), min((sents[i + 1]["start"] if i + 1 < len(sents) else s["end"]) - start, length))
+             for i, s in enumerate(sents) if i % 2 and s["text"]]
+    return [(a, b) for a, b in spans if b - a >= 0.8 and a >= after and not any(a < y and x < b for x, y in matte)]
+
+
+def punch_vf(spans: list, W: int, H: int) -> str:
+    """Крупный план поверх обычного; точка наезда — верхняя треть, где лицо."""
+    on = "+".join(f"between(t,{a:.2f},{b - 0.02:.2f})" for a, b in spans)
+    return (f",split[wide][near];[near]scale={int(W * PUNCH) // 2 * 2}:{int(H * PUNCH) // 2 * 2}:flags=lanczos,"
+            f"crop={W}:{H}:(iw-{W})/2:(ih-{H})*0.35[close];[wide][close]overlay=0:0:enable='{on}'")
 
 
 def _terms_stamp() -> str:
@@ -628,7 +684,7 @@ def _terms_stamp() -> str:
     return str(int(terms.TERMS_FILE.stat().st_mtime)) if terms.TERMS_FILE.exists() else ""
 
 
-TERMS_CACHE = BASE_DIR / "cache" / "terms"  # найденные картинки к словам, общие для всех видео
+TERMS_CACHE = BASE_DIR / "cache" / "terms_big"  # найденные картинки к словам, общие для всех видео
 FILLERS = re.compile(r"^(э+|э-э+|эм+|м+|мм+|а-а+|ну|короче|типа|как бы|это самое|вот|ммм|енді|яғни)$", re.IGNORECASE)
 
 
@@ -742,8 +798,8 @@ def plan_frames(base: Path, sents: list[dict], workdir: Path, n: int = 8) -> lis
 # Хороший монтаж «говорящей головы»: основа для «ИИ смонтирует всё сам», ИИ меняет её под конкретный ролик
 AUTO_BASE = dict(cut_silence=True, remove_fillers=True, subtitles=True, sub_keywords=True,
                  audio_clean=True, hook=True, ai_plan=True, facts=True, aspect="9:16", music=True, music_track="ai",
-                 sfx=True, sfx_track="ai")
-NEED_SPEECH = ["cut_silence", "remove_fillers", "subtitles", "sub_keywords", "ai_plan", "facts", "term_images", "max_len"]
+                 punch=True, sfx=True, sfx_track="ai")
+NEED_SPEECH = ["cut_silence", "remove_fillers", "subtitles", "sub_keywords", "ai_plan", "facts", "term_images", "max_len", "punch"]
 
 
 def phrases(words: list | None, start: float, end: float) -> list[dict]:
@@ -800,27 +856,28 @@ def ai_whooshes(workdir: Path, sents: list[dict], start: float, on_step) -> tupl
     return plan["track"], [max(s["start"] - start - 0.08, 0) for s in sents if s["i"] in plan["phrases"]]
 
 
+WHOOSH_GAP = 5  # секунд между вжухами
 INTRO_SEC = titles.INTRO_SEC  # заголовок идёт поверх начала, голос уже звучит: пустая заставка без звука теряет зрителя
 
 
 def fact_cards(words: list, workdir: Path, opt: EditOptions, start: float, end: float, use_ai: bool, on_step, notes: list):
-    """Даты и названия из речи: [(начало, конец, текст, пояснение)] от начала куска, по порядку и без наложений."""
+    """Даты и названия из речи: [(начало, конец, текст, пояснение, что искать для картинки)] от начала куска, по порядку и без наложений."""
     if not words or not use_ai:
         notes.append("🗓 Даты и названия не показал: " + ("ИИ сейчас недоступен" if words else "в видео нет речи"))
         return []
     on_step("🗓 ИИ ищет даты и названия...")
     sents = phrases(words, start, end)
     by_id, result = {s["i"]: s for s in sents}, []
-    for i, word, text, note in ai_cached(workdir, "facts", json.dumps(sents, ensure_ascii=False),
+    for i, word, text, note, query in ai_cached(workdir, "facts2", json.dumps(sents, ensure_ascii=False),
                                          lambda: ai.key_facts(sents), []):
         s, stem = by_id[i], (word.lower().split() or [""])[0][:5]
         t = next((w[0] for w in words if stem and s["start"] - 0.05 <= w[0] <= s["end"]
                   and w[2].strip(" «\"(").lower().startswith(stem)), s["start"])
-        result.append((max(t - start, 0), min(t - start + 2.4, end - start), text, note))
+        result.append((max(t - start, 0), min(t - start + 2.4, end - start), text, note, query))
     result.sort()
     # следующая карточка звучит раньше, чем ушла прошлая, — прошлую убираем раньше
-    return [(a, min(b, result[i + 1][0] - 0.05) if i + 1 < len(result) else b, text, note)
-            for i, (a, b, text, note) in enumerate(result)]
+    return [(a, min(b, result[i + 1][0] - 0.05) if i + 1 < len(result) else b, text, note, query)
+            for i, (a, b, text, note, query) in enumerate(result)]
 
 
 def ref_slide(kind: str, ref: str, text: str, workdir: Path, W: int, H: int, base: Path, at: float, use_ai: bool,
@@ -864,12 +921,11 @@ def ai_plan(workdir: Path, opt: EditOptions, words, start: float, end: float, us
                      lambda: ai.edit_plan(sents, frames), {})
     by_id, length = {s["i"]: s for s in sents}, end - start
 
-    def find(i: int, query: str) -> list[Path]:
+    def find(i: int, query: str) -> Path | None:
         said = by_id[i]["text"]
         key = int(hashlib.md5(f"{i} {query}".encode()).hexdigest()[:7], 16)  # при правках фото то же, у разных фраз — разные
-        cached = workdir / "plan" / f"web_{key}_0.jpg"
-        return [cached] if cached.exists() else photo_search.search_photos(query, 1, workdir / "plan", key,
-                                                                           pick=photo_pick(query, said))
+        cached = [p for p in (workdir / "plan" / f"clip_{key}.mp4", workdir / "plan" / f"web_{key}_0.jpg") if p.exists()]
+        return cached[0] if cached else photo_search.search_media(query, workdir / "plan", key, photo_pick(query, said))
 
     media = []
     broll = plan.get("broll", [])
@@ -877,8 +933,10 @@ def ai_plan(workdir: Path, opt: EditOptions, words, start: float, end: float, us
         s = by_id[i]
         if found:
             a = max(s["start"] - start, 0)
-            media.append((found[0], layout, a, min(a + 3.0, length)))
-    cards = [(max(by_id[i]["start"] - start, 0), min(max(by_id[i]["end"], by_id[i]["start"] + 2.0) - start, length), text, "")
+            pw, ph, _ = frame_sizes(found, "orig")
+            # горизонтальное — в верхнюю половину: на весь экран от него осталась бы треть
+            media.append((found, "top" if pw > ph * 1.2 else layout, a, min(a + 3.0, length)))
+    cards = [(max(by_id[i]["start"] - start, 0), min(max(by_id[i]["end"], by_id[i]["start"] + 2.0) - start, length), text, "", "")
              for i, text in plan.get("cards", [])]
     notes.append(f"🎬 План ИИ: перебивок {len(media)}" + ("" if opt.facts else f", карточек {len(cards)}"))
     return media, cards
@@ -888,16 +946,16 @@ def broll_fit(path: Path, w: int, h: int, tag: str) -> str:
     """Перебивка в прямоугольник w×h. Близкие пропорции — заполняем с обрезкой краёв;
     сильно другие (горизонтальное фото в вертикальный кадр) — целиком поверх размытой копии, чтобы не отрезать половину."""
     pw, ph, _ = frame_sizes(path, "orig")
-    if abs((pw / ph) / (w / h) - 1) < 0.35:
+    if abs((pw / ph) / (w / h) - 1) < 0.5:
         return f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1"
     return (f"split[ba{tag}][bb{tag}];[ba{tag}]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},boxblur=20:5[bbg{tag}];"
             f"[bb{tag}]scale={w}:{h}:force_original_aspect_ratio=decrease[bfg{tag}];[bbg{tag}][bfg{tag}]overlay=(W-w)/2:(H-h)/2,setsar=1")
 
 
-def blur_edges(a: float, b: float, out: bool = True) -> str:
+def blur_edges(a: float, b: float) -> str:
     """Появление из размытия (и уход в размытие): два шага, сильное и слабое, по 0.08 с.
     shortcut: размытие ступенькой, а не плавно — gblur не меняет силу по времени; плавно — через sendcmd."""
-    on = [(a, a + 0.08, 14), (a + 0.08, a + 0.16, 5)] + ([(b - 0.16, b - 0.08, 5), (b - 0.08, b, 14)] if out else [])
+    on = [(a, a + 0.08, 14), (a + 0.08, a + 0.16, 5), (b - 0.16, b - 0.08, 5), (b - 0.08, b, 14)]
     return ",".join(f"gblur=sigma={s}:enable='between(t,{x:.2f},{y:.2f})'" for x, y, s in on)
 
 
@@ -991,7 +1049,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
 
     words = None
     need_words = audio and (opt.subtitles or opt.remove_fillers or opt.smart_cut or opt.sub_keywords
-                            or (opt.hook and not opt.hook_text) or opt.term_images or opt.ai_plan or opt.facts
+                            or (opt.hook and not opt.hook_text) or opt.term_images or opt.ai_plan or opt.facts or opt.punch
                             or (ai.available() and ((opt.cta and not opt.cta_text) or (opt.music and opt.music_track == "ai")
                                                     or (opt.sfx and opt.sfx_track == "ai"))))
     if need_words:
@@ -1122,7 +1180,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     plan_media, cards = ai_plan(workdir, opt, words, start, end, use_ai, on_step, notes, base)
     if opt.facts:  # свои карточки полнее, чем 1-3 из плана перебивок
         cards = fact_cards(words, workdir, opt, start, end, use_ai, on_step, notes)
-    cards = [(a, b, subs.fix_text(text, opt.replacements), subs.fix_text(note, opt.replacements)) for a, b, text, note in cards]
+    cards = [(a, b, subs.fix_text(text, opt.replacements), subs.fix_text(note, opt.replacements), query) for a, b, text, note, query in cards]
     if opt.asked_fixes:  # слова нет ни в речи, ни в титрах — говорим, а не молча отдаём тот же ролик
         text = " ".join([*(w[2].strip() for w in words or [] if start <= w[0] < end), *(w[2] for ln in lines for w in ln),
                          hook_text, cta_text, *(c[2] for c in cards)]).lower()
@@ -1220,20 +1278,25 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         if p.suffix.lower() in VIDEO_EXT:  # видео клиента — перебивкой в той же раскладке, что и фото
             media.append((p, layout, a, b))
         else:
-            overlays.append((card_for(p, workdir, W, H, layout, ""), a, b, layout))
+            overlays.append((card_for(p, workdir, W, H, layout, "", b - a), a, b, layout))
     if opt.term_images:
         overlays = term_overlays(words or [], workdir, opt, W, H, start, length, overlays, on_step, notes, use_ai, cards)
     if hook_end:  # заголовок и картинка одновременно спорят за внимание: картинка ждёт его конца
         overlays = [(card, max(a, hook_end), b, lay) for card, a, b, lay in overlays if b - max(a, hook_end) >= 0.8]
         plan_media = [(p, lay, max(a, hook_end), b) for p, lay, a, b in plan_media if b - max(a, hook_end) >= 0.8]
+    pictured, cards = [c for c in cards if c[4]], [c for c in cards if not c[4]]
+    if pictured:
+        overlays = name_overlays(pictured, workdir, opt, W, H, hook_end, overlays, media, on_step, notes)
     busy = [(a, b) for _, a, b, _ in overlays] + [(m[2], m[3]) for m in media]
     media += [m for m in plan_media if not any(a < m[3] and m[2] < b for a, b in busy)]  # перебивки ИИ — без наложений
+    frozen = [m for m in media if m[0].suffix.lower() not in VIDEO_EXT]  # фото вместо видео: оживляем наездом
+    media = [m for m in media if m not in frozen]
+    overlays += [(card_for(p, workdir, W, H, lay, "", b - a), a, b, lay) for p, lay, a, b in frozen]
 
-    # карточки с датами — не под заголовком и не поверх другой картинки сверху (поверх фото на весь экран можно)
-    # у картинок к словам и на весь экран сверху подпись
-    taken = [(a, b) for _, a, b, lay in overlays if lay != "full" or opt.term_images] + [(m[2], m[3]) for m in media if m[1] != "full"]
+    # карточки с датами — не под заголовком и не поверх другой картинки: два акцента сразу спорят за внимание
+    taken = [(a, b) for _, a, b, lay in overlays ] + [(m[2], m[3]) for m in media]
     facts = []
-    for a, b, text, note in cards:
+    for a, b, text, note, _ in cards:
         a = max(a, hook_end)  # дата прозвучала под заголовком — покажем сразу после него
         # между карточками пауза от 2 с: подряд они висят весь ролик и закрывают кадр (в примерах — редкие акценты)
         if b - a >= 0.8 and not any(a < y and x < b for x, y in taken) and (not facts or a >= facts[-1][1] + 2.0):
@@ -1246,9 +1309,11 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     if use_ass:
         if not has_subtitles_filter():
             raise RuntimeError("В ffmpeg нет фильтра subtitles (нужен libass). На macOS: brew install ffmpeg-full")
-        low = {"top": 0.46, "card": 0.41, **({"full": 0.12} if opt.term_images else {})}  # докуда сверху кадр занят картинкой
+        low = {"top": 0.46, "card": motion.CARD_LOW}  # докуда сверху кадр занят картинкой
         blocked = [(a, b, int(H * low[lay])) for a, b, lay in [*((a, b, lay) for _, a, b, lay in overlays),
                                                               *((a, b, lay) for _, lay, a, b in media)] if lay in low]
+        if hook_key == "photo_split":
+            blocked.append((0.0, hook_end, int(H * titles.TOP_SHARE)))
         bottoms = subs.write_ass(workdir / "subs.ass", lines, opt, W, H, keywords, facts,
                                  skip_until=0 if opt.sub_pos == "bottom" and not (opt.sub_size == "XL" and hook_key in titles.LOW) else hook_end,
                                  blocked=blocked)
@@ -1257,6 +1322,9 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     # человек поверх фото «за человеком» и карточек: фото не закрывают лицо
     matte = [(a, b) for _, a, b, lay in overlays if lay in ("behind", "card")] + \
             [(m[2], m[3]) for m in media if m[1] == "behind"] + ([(0.0, hook_end)] if hook_key == "behind" else [])
+    zooms = punch_spans(phrases(words, start, end), start, length, matte, hook_end) if opt.punch and words else []
+    if zooms:
+        notes.append(f"🔍 Смена крупности: {len(zooms)}")
     mask_idx = None
     if matte:
         small = tuple(int(x * min(1, 1280 / max(fit))) // 2 * 2 for x in fit)  # маску в 1080p не считаем: вдвое дольше, а край тот же
@@ -1300,8 +1368,10 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     if opt.sfx and not whoosh:
         notes.append("Звуковые эффекты не добавлены: нет файлов в sfx/ (python tools/get_sfx.py)")
     vol = SFX_VOLUME.get(opt.sfx_volume, 0.45)
-    shown = [a for a, _ in busy] + [m[2] for m in media if (m[2], m[3]) not in busy]
-    shown += [t for t in accents if all(abs(t - a) > 1.5 for a in shown)]  # не два вжуха подряд
+    shown = []
+    for t in sorted([o[1] for o in overlays] + [m[2] for m in media]) + accents:  # один и тот же вжух на каждой вставке выдаёт автомонтаж
+        if all(abs(t - x) >= WHOOSH_GAP for x in shown):
+            shown.append(t)
     for path, times, k in ((whoosh, sorted(shown), 1),
                            (pop, ([0.0] if hook_text else []) + [f[0] for f in facts] + ([length] if opt.cta else []), 0.6)):
         if path and times:
@@ -1314,6 +1384,8 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
 
     # --- видео ---
     vf = f"[{vid}:v]fps={bgswap.FPS},{look}"
+    if zooms:
+        vf += punch_vf(zooms, W, H)
     last = None
     if overlay_inputs or media_inputs or fact_inputs or intro_input is not None or mask_idx is not None:
         vf += "[base]"
@@ -1322,7 +1394,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         vf += (f";[base]split[base1][pc];[{mask_idx}:v]format=gray,scale={fit[0]}:{fit[1]},"
                f"pad={W}:{H}:{(W - fit[0]) // 2}:{(H - fit[1]) // 2}:black[mk];[pc][mk]alphamerge[person]")
         last = "base1"
-    top_h = int(H * 0.46) // 2 * 2  # высота перебивки сверху, как у карточки «top» (photos.make_card)
+    top_h = int(H * 0.46) // 2 * 2  # высота перебивки сверху, как у карточки «top» (motion.clip)
 
     def speaker_down(last: str, tag: str, on: str) -> tuple[str, str]:
         """Пока перебивка сверху, человек съезжает вниз: показываем полосу кадра с 12% высоты, где обычно голова.
@@ -1333,9 +1405,10 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     for j, (idx, a, b, layout) in enumerate(overlay_inputs):
         T, on = f"(t-{a:.2f})", f"enable='between(t,{a:.2f},{b:.2f})'"
         rise = f"pow(1-min({T}/0.35,1),3)"  # 1 → 0: быстро, потом мягко тормозит
-        soft = {"behind": 0.4, "full": 0.1}.get(layout, 0.25)  # на весь экран — почти встык: полупрозрачный человек выглядит призраком
+        soft = 0.4 if layout == "behind" else 0.25
         # фото за человеком просто проступает: резкое появление выдаёт, что фон подменили
-        fades = ("" if layout == "behind" else blur_edges(a, b, out=layout != "full") + ",") + \
+        # на весь экран и пополам — прямая склейка, как режет человек: полупрозрачная картинка поверх лица выглядит призраком
+        fades = "null" if layout in ("full", "top") else ("" if layout == "behind" else blur_edges(a, b) + ",") + \
             f"fade=t=in:st={a:.2f}:d={soft}:alpha=1,fade=t=out:st={max(b - soft, a):.2f}:d={soft}:alpha=1"
         pos = "0:0"
         if layout == "top":  # верхняя половина: выезжает сверху, человек съезжает вниз
@@ -1343,7 +1416,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
             down, last = speaker_down(last, f"c{j}", on)
             vf += down
         elif layout == "card":  # карточка поднимается на место
-            pos = f"(W-w)/2:'H*0.06+H*0.03*{rise}'"
+            pos = f"(W-w)/2:'if(gt(h,H*0.25),H*0.08,H*0.14)+H*0.03*{rise}'"  # невысокая — ниже шапки Instagram
         vf += (f";[{idx}:v]setpts=PTS-STARTPTS+{a:.2f}/TB,format=rgba,{fades}[p{j}];"
                f"[{last}][p{j}]overlay={pos}:{on}[o{j}]")
         last = f"o{j}"
@@ -1353,13 +1426,13 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         src = f"[{idx}:v]setpts=PTS-STARTPTS+{a:.2f}/TB," if p.suffix.lower() in VIDEO_EXT else f"[{idx}:v]"
         on = f"enable='between(t,{a:.2f},{b:.2f})'"
         if layout in ("full", "behind"):
-            # на весь экран — входит из размытия, за человеком — проступает
-            blur = (f",{blur_edges(a, b, out=False)}" if layout == "full" else
+            # на весь экран — прямая склейка, за человеком — проступает
+            blur = ("" if layout == "full" else
                     f",format=rgba,fade=t=in:st={a:.2f}:d=0.4:alpha=1,fade=t=out:st={max(b - 0.4, a):.2f}:d=0.4:alpha=1")
             vf += f";{src}{broll_fit(p, W, H, tag)}{blur}[p{tag}];[{last}][p{tag}]overlay=0:0:{on}[o{tag}]"
         elif layout == "top":
             down, last = speaker_down(last, tag, on)
-            vf += down + f";{src}{broll_fit(p, W, top_h, tag)},{blur_edges(a, b)}[p{tag}];[{last}][p{tag}]overlay=0:0:{on}[o{tag}]"
+            vf += down + f";{src}{broll_fit(p, W, top_h, tag)}[p{tag}];[{last}][p{tag}]overlay=0:0:{on}[o{tag}]"
         else:  # карточкой: небольшое окно сверху по центру
             pw, ph = int(W * 0.72) // 2 * 2, int(H * 0.35) // 2 * 2
             vf += (f";{src}scale={pw}:{ph}:force_original_aspect_ratio=decrease,pad=iw+12:ih+12:6:6:white,format=rgba,"

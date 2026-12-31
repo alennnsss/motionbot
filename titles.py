@@ -63,6 +63,16 @@ class Scene:
         return _cover(self.frames[-1].convert("RGBA"), self.W, self.H)
 
     @property
+    def low(self) -> float:
+        """Ниже этой доли высоты текст не ставим: в вертикальном ролике там описание, ник и кнопки Instagram."""
+        return 0.64 if self.H > self.W * 1.5 else 0.8
+
+    @property
+    def middle(self) -> float:
+        """Середина той части кадра, которую не закрывает Instagram (14–64%)."""
+        return self.H * (0.41 if self.low < 0.8 else 0.5)
+
+    @property
     def unit(self) -> int:
         return min(self.W, self.H)
 
@@ -303,7 +313,7 @@ def _photo_text(sc: Scene):
     def draw(t, dur):
         c = zoomed(photo, 1 + 0.09 * t / dur)
         c.alpha_composite(dark)
-        tx.rise(c, sc.W * 0.08, sc.H * 0.8 - tx.h, t, 0.05)
+        tx.rise(c, sc.W * 0.08, sc.H * sc.low - tx.h, t, 0.05)
         return c
     return draw
 
@@ -349,17 +359,18 @@ def i_photo_split(sc: Scene):
 
 
 def i_photo_print(sc: Scene):
-    w, h = int(sc.unit * 0.62), int(sc.H * 0.38)
+    tall = sc.low < 0.8
+    w, h = int(sc.unit * 0.62), int(sc.H * (0.3 if tall else 0.38))
     card = blank(w + 28, h + 28, WHITE)
     card.alpha_composite(sc.pic(0, w, h), (14, 14))
     card, dim = shadow(card, 24), tint(sc.W, sc.H, 0.5)
-    tx = Text(sc.text, BLACK, sc.W * 0.86, sc.H * 0.19, sc.unit * 0.12, WHITE, sc.accent, "center")
+    tx = Text(sc.text, BLACK, sc.W * 0.86, sc.H * (0.14 if tall else 0.19), sc.unit * 0.12, WHITE, sc.accent, "center")
 
     def draw(t):
         c, p, out = blank(sc.W, sc.H), back(t, 0, 0.5), leave(t, INTRO_SEC - 0.4, 0.38)
         put(c, dim, 0, 0, 1 - out)
         put(c, card, (sc.W - card.width) / 2, sc.H * 0.08 - 48 - out * sc.H * 0.8, min(t * 8 + 0.3, 1), 1.35 - 0.35 * p, -9 + 5 * p)
-        tx.rise(c, (sc.W - tx.w) / 2, sc.H * 0.51, t, 0.2, alpha=1 - out)
+        tx.rise(c, (sc.W - tx.w) / 2, sc.H * (0.4 if tall else 0.51), t, 0.2, alpha=1 - out)
         return c
     return draw
 
@@ -422,8 +433,9 @@ def _slam(c, lines, sc, t, y, out=0.0):
 
 
 def i_big_type(sc: Scene):
-    lines, dim = full_lines(sc, sc.W * 0.88, sc.H * 0.46, (WHITE, sc.accent)), tint(sc.W, sc.H, 0.5)
-    y0 = sc.H * 0.42 - sum(ln.h for _, ln in lines) / 2
+    tall = sc.low < 0.8  # в вертикальном кадре под заголовком стоят субтитры
+    lines, dim = full_lines(sc, sc.W * 0.88, sc.H * (0.34 if tall else 0.46), (WHITE, sc.accent)), tint(sc.W, sc.H, 0.5)
+    y0 = sc.H * (0.34 if tall else 0.42) - sum(ln.h for _, ln in lines) / 2
 
     def draw(t):
         c, out = blank(sc.W, sc.H), leave(t, INTRO_SEC - 0.4, 0.38)
@@ -571,9 +583,9 @@ def i_curtain(sc: Scene):
 
 def _letters_mask(sc: Scene) -> tuple[Image.Image, tuple[float, float]]:
     """Маска букв и точка внутри толстого штриха ближе к центру: через неё камера пролетает сквозь текст."""
-    lines = full_lines(sc, sc.W * 0.9, sc.H * 0.7, (WHITE, WHITE))
+    lines = full_lines(sc, sc.W * 0.9, sc.H * (0.44 if sc.low < 0.8 else 0.7), (WHITE, WHITE))
     layer = blank(sc.W, sc.H)
-    _slam(layer, lines, sc, 9, (sc.H - sum(ln.h for _, ln in lines)) / 2)
+    _slam(layer, lines, sc, 9, sc.middle - sum(ln.h for _, ln in lines) / 2)
     mask = layer.getchannel("A")
     small = mask.resize((sc.W // 8, sc.H // 8), Image.BOX).filter(ImageFilter.GaussianBlur(2))
     px, (w, h) = small.load(), small.size
@@ -613,8 +625,9 @@ def _torn(img: Image.Image, seed: str, depth: float) -> Image.Image:
 
 
 def i_paper(sc: Scene):
-    pic = shadow(_torn(sc.pic(0, sc.W * 0.78, sc.H * 0.4), sc.text, sc.unit * 0.025), 20)
-    tx = Text(sc.text, HAND, sc.W * 0.7, sc.H * 0.2, sc.unit * 0.15, INK, align="center", lh=0.95)
+    tall = sc.low < 0.8
+    pic = shadow(_torn(sc.pic(0, sc.W * 0.78, sc.H * (0.32 if tall else 0.4)), sc.text, sc.unit * 0.025), 20)
+    tx = Text(sc.text, HAND, sc.W * 0.7, sc.H * (0.12 if tall else 0.2), sc.unit * 0.15, INK, align="center", lh=0.95)
     still = tx.still()
     strip = blank(still.width + tx.size * 0.4, still.height, "#F6F1E7")
     put(strip, still, tx.size * 0.2, 0)
@@ -626,7 +639,7 @@ def i_paper(sc: Scene):
         rnd, st = random.Random(s), s / 8 + 0.06
         a, b = back(st, -0.1, 0.45), back(st, 0.15, 0.45)
         put(c, pic, (sc.W - pic.width) / 2 - out * sc.W, sc.H * 0.08 - (1 - a) * sc.H * 0.5, angle=3 + rnd.uniform(-0.7, 0.7))
-        put(c, strip, (sc.W - strip.width) / 2 + (1 - b + out) * sc.W, sc.H * 0.43, angle=-3 + rnd.uniform(-0.7, 0.7))
+        put(c, strip, (sc.W - strip.width) / 2 + (1 - b + out) * sc.W, sc.H * (0.34 if tall else 0.43), angle=-3 + rnd.uniform(-0.7, 0.7))
         return c
     return draw
 
@@ -655,35 +668,36 @@ def o_photo(sc: Scene):
 
     def draw(t):
         c = base(t, OUTRO_SEC)
-        ImageDraw.Draw(c).rectangle((sc.W * 0.08, sc.H * 0.82, sc.W * (0.08 + 0.3 * ease(t, 0.5, 0.6)), sc.H * 0.82 + 7), fill=sc.accent)
+        ImageDraw.Draw(c).rectangle((sc.W * 0.08, sc.H * (sc.low + 0.01), sc.W * (0.08 + 0.3 * ease(t, 0.5, 0.6)), sc.H * (sc.low + 0.01) + 7), fill=sc.accent)
         return c
     return draw
 
 
 def o_split(sc: Scene):
-    h, last = int(sc.H * 0.52), sc.last
+    tall = sc.low < 0.8
+    h, last = int(sc.H * (0.4 if tall else 0.52)), sc.last
     pic, panel = sc.pic(0, sc.W, h), blank(sc.W, sc.H - h, sc.bg)
-    tx = Text(sc.text, BLACK, sc.W * 0.84, sc.H * 0.32, sc.unit * 0.13, on(sc.bg), seen(sc))
+    tx = Text(sc.text, BLACK, sc.W * 0.84, sc.H * (0.21 if tall else 0.32), sc.unit * 0.13, on(sc.bg), seen(sc))
 
     def draw(t):
         c, p = last.copy(), ease(t, 0, 0.5)
         put(c, zoomed(pic, 1 + 0.07 * t / OUTRO_SEC), 0, -h * (1 - p))
         put(c, panel, 0, sc.H - panel.height * p)
-        tx.rise(c, sc.W * 0.08, h + (panel.height - tx.h) / 2, t, 0.35)
+        tx.rise(c, sc.W * 0.08, h + sc.H * 0.03 if tall else h + (panel.height - tx.h) / 2, t, 0.35)
         return c
     return draw
 
 
 def o_shrink(sc: Scene):
-    last = sc.last
-    tx = Text(sc.text, BLACK, sc.W * 0.84, sc.H * 0.24, sc.unit * 0.12, on(sc.bg), seen(sc), "center")
+    last, tall = sc.last, sc.low < 0.8
+    tx = Text(sc.text, BLACK, sc.W * 0.84, sc.H * (0.12 if tall else 0.24), sc.unit * 0.12, on(sc.bg), seen(sc), "center")
 
     def draw(t):
         c, p = blank(sc.W, sc.H, sc.bg), ease(t, 0, 0.7)
-        k = 1 - 0.5 * p
+        k = 1 - (0.64 if tall else 0.5) * p
         img = _rounded(last.resize((int(sc.W * k), int(sc.H * k)), Image.BILINEAR), int(sc.unit * 0.05 * p))
         put(c, img, (sc.W - img.width) / 2, sc.H * (0.18 if sc.logo else 0.13) * p)
-        tx.rise(c, (sc.W - tx.w) / 2, sc.H * 0.71, t, 0.4)
+        tx.rise(c, (sc.W - tx.w) / 2, sc.H * ((0.56 if sc.logo else 0.52) if tall else 0.71), t, 0.4)
         return c
     return draw
 
@@ -709,7 +723,7 @@ def o_follow(sc: Scene):
             ImageDraw.Draw(img).line([(x, y + s * 0.5), (x + s * 0.35, y + s * 0.85), (x + s * 0.95, y + s * 0.15)], WHITE, 6, "curve")
         btn.append(img)
     cur = _cursor(int(u * 0.075))
-    y0 = (sc.H - ring.height - tx.h - bh - u * 0.14) / 2
+    y0 = sc.middle - (ring.height + tx.h + bh + u * 0.14) / 2
 
     def draw(t):
         c, y = soft.copy(), y0 + ring.height + tx.h + u * 0.14
@@ -787,8 +801,8 @@ def o_grid(sc: Scene):
 
 
 def o_big_type(sc: Scene):
-    lines = full_lines(sc, sc.W * 0.88, sc.H * 0.66, (on(sc.bg), seen(sc)))
-    y0 = (sc.H - sum(ln.h for _, ln in lines)) / 2
+    lines = full_lines(sc, sc.W * 0.88, sc.H * (0.44 if sc.low < 0.8 else 0.66), (on(sc.bg), seen(sc)))
+    y0 = sc.middle - sum(ln.h for _, ln in lines) / 2
 
     def draw(t):
         c = blank(sc.W, sc.H, sc.bg)

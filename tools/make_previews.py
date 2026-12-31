@@ -7,8 +7,10 @@ import os
 import subprocess
 import sys
 import tempfile
-from types import SimpleNamespace
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -160,40 +162,35 @@ def titles_preview(person: Path, pics: list[Path]):
                        ["-c:v", "libx264", "-crf", "27", "-preset", "slow", "-pix_fmt", "yuv420p", "-movflags", "+faststart"])
 
 
-def templates_preview(person: Path):
-    """Каждый шаблон дизайна живьём: заголовок → субтитры → финал. По ролику на шаблон (приложение) и все вместе (бот)."""
-    W, H, talk = 360, 640, 2.8
+def templates_preview(person: Path, pics: list[Path]):
+    """Каждый шаблон живьём: его собирает настоящий монтаж. По ролику на шаблон (приложение) и все вместе (бот)."""
+    say = ["Снимаю", "видео", "каждый", "день.", "А", "монтирует", "за", "меня", "бот."]
+    start = titles.INTRO_SEC
+    times = [start + i * 0.45 for i in range(4)] + [start + 2.0 + i * 0.45 for i in range(5)]
+    words = [[t, t + 0.4, " " + w] for t, w in zip(times, say)]
     (OUT / "templates").mkdir(exist_ok=True)
-    face = _cover(Image.open(person).convert("RGB"), W, H)
-    say = ["снимаю", "видео", "каждый", "день", "без", "монтажа"]
-    start, step = titles.INTRO_SEC, talk / len(say)
-    words = [[start + i * step, start + (i + 1) * step, w] for i, w in enumerate(say)]
     clips = []
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, mock.patch.object(editor.ai, "available", lambda *a: False), \
+            mock.patch.object(editor, "_cached_words", lambda *a: [list(w) for w in words]):
         tmp = Path(os.path.realpath(tmp))  # /var — симлинк на /private/var
         fonts = os.path.relpath(ROOT / "fonts", tmp)
-        for key, (_, _, settings) in templates.TEMPLATES.items():
-            opt = editor.EditOptions()
+        _cover(Image.open(person).convert("RGB"), 720, 1280).save(tmp / "face.png")
+        subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-loop", "1", "-r", "30", "-t", str(start + 4.4), "-i", str(tmp / "face.png"),
+                        "-f", "lavfi", "-i", "anullsrc", "-shortest", "-pix_fmt", "yuv420p", str(tmp / "talk.mp4")], check=True)
+
+        def one(i: int) -> Path:
+            key, (_, _, settings) = list(templates.TEMPLATES.items())[i]
+            opt = editor.EditOptions(aspect="9:16", photos=True, photo_files=[[str(pics[i % len(pics)].resolve()), "видео"]],
+                                     hook_text="3 ошибки новичков", cta_text="Пиши «ХОЧУ» в директ")
             templates.apply(opt, key, settings)
-            still = tmp / f"{key}.png"
-            face.save(still)
-            graded = tmp / f"{key}_c.png"
-            subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(still), "-vf", editor.COLOR_PRESETS[opt.color_preset],
-                            "-frames:v", "1", str(graded)], check=True)
-            frame, accent = Image.open(graded).convert("RGB"), titles.color(opt.sub_hl_color, "#FFD24A")
-            scene = dict(W=W, H=H, accent=accent, photos=[], frames=[frame] * 4)
-            head = titles.intro(opt.hook_style, titles.Scene(text="3 ошибки новичков", **scene), tmp / f"{key}_i.mkv")
-            tail = titles.outro(opt.cta_style, titles.Scene(text="Пиши «ХОЧУ» в директ", bg=titles.color(opt.cta_bg, "#111111"), **scene),
-                                tmp / f"{key}_o.mp4")
-            subs.write_ass(tmp / "s.ass", subs.build_lines(words, opt, 0, 99), opt, W, H)
+            (tmp / key).mkdir()
+            full, _ = editor.process(tmp / "talk.mp4", tmp / key, opt)
             out = OUT / "templates" / f"{key}.mp4"
-            subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-loop", "1", "-r", str(titles.FPS), "-t", f"{start + talk}", "-i", str(graded),
-                            "-i", str(head), "-i", str(tail), "-filter_complex",
-                            f"[0:v]format=yuv420p,subtitles=s.ass:fontsdir={fonts}[b];[b][1:v]overlay=eof_action=pass,setsar=1,format=yuv420p[a];"
-                            f"[2:v]setsar=1,format=yuv420p[o];[a][o]concat=n=2:v=1:a=0[v]",
-                            "-map", "[v]", "-an", "-c:v", "libx264", "-crf", "28", "-preset", "slow", "-movflags", "+faststart", str(out)],
-                           cwd=tmp, check=True)
-            clips.append(out)
+            subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(full), "-vf", "scale=360:640", "-an", "-c:v", "libx264", "-crf", "28",
+                            "-preset", "slow", "-movflags", "+faststart", str(out)], check=True)
+            return out
+        with ThreadPoolExecutor(4) as pool:
+            clips = list(pool.map(one, range(len(templates.TEMPLATES))))
         label = "MB Montserrat"
         cells = "".join(f"[{i}:v]scale=270:480,drawbox=0:0:270:44:black@0.55:fill,subtitles=n{i}.ass:fontsdir={fonts}[c{i}];" for i in range(len(clips)))
         for i, (title, _, _) in enumerate(templates.TEMPLATES.values()):
@@ -212,7 +209,7 @@ if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)
     if len(sys.argv) > 1:
         titles_preview(Path(sys.argv[1]), [Path(p) for p in sys.argv[2:]])
-        templates_preview(Path(sys.argv[1]))
+        templates_preview(Path(sys.argv[1]), [Path(p) for p in sys.argv[2:]] or [Path(sys.argv[1])])
     fonts_preview()
     colors_preview()
     styles_preview()

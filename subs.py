@@ -59,6 +59,14 @@ def emotion_tags(emotion: str, offset_ms: int) -> str:
     return tags + "".join(f"\\t({offset_ms + a},{offset_ms + b},\\fscx{s}\\fscy{s})" for a, b, s in steps)
 
 
+def edge(W: int, H: int, side: str) -> int:
+    """Отступ субтитров от края в пикселях. В вертикальном ролике Instagram закрывает снизу около 35% кадра (ник, описание,
+    кнопки) и сверху 14%, поэтому «снизу» — это над описанием, а не у самого края."""
+    if H <= W * 1.5:
+        return int(H * 45 / 288)
+    return int(H * (0.35 if side == "bottom" else 0.156))
+
+
 def ass_color(value: str, alpha: str = "00") -> str:
     h = styles.to_hex(value)
     return f"&H{alpha}{h[5:7]}{h[3:5]}{h[1:3]}"
@@ -239,12 +247,12 @@ FACT_FPS = 30  # столько же кадров, сколько в готов�
 def fact_events(a: float, b: float, text: str, note: str, frames: list[str], font: str, accent: str,
                 W: int, H: int) -> tuple[list[tuple], int]:
     """Дата, цена или название вверху кадра, без плашки: слова по очереди выезжают из-под невидимой линии, число набегает
-    (frames — тексты по кадрам из slides.count_frames), под процентами заполняется шкала, под остальным растёт черта.
+    (frames — тексты по кадрам из slides.count_frames), под процентами заполняется шкала.
     Возвращает события и нижнюю границу блока. Движение — по событию на кадр: \\move в ASS только равномерный."""
     if font.endswith(("Medium", "Light")):
         font = "MB Montserrat"  # тонкие буквы на живом видео теряются
     bold = int(font in styles.BOLD)
-    avail, top = W * 0.86, H * 0.075
+    avail, top = W * 0.86, H * (0.14 if H > W * 1.5 else 0.075)
     words, note = _clean(text).split(), _clean(note)
     counted = [_clean(f).split() for f in frames]
     size = max(fit_size([" ".join(words)], font, H * 0.085, avail, headroom=1.0), H * 0.055)  # в одну строку, длинное — в две
@@ -282,14 +290,13 @@ def fact_events(a: float, b: float, text: str, note: str, frames: list[str], fon
     y += H * 0.014
     share = re.search(r"(?<![\d.,])(\d{1,3})(?:[.,]\d+)?\s*%", text)
     share = int(share.group(1)) if share and int(share.group(1)) <= 100 else None
-    bw, bh = int(W * (0.6 if share is not None else 0.16)), max(int(H * (0.008 if share is not None else 0.004)), 3)
-    bar = f"m 0 0 l {bw} 0 {bw} {bh} 0 {bh}"
-    x, t0 = (W - bw) / 2, a + 0.12
     if share is not None:
+        bw, bh = int(W * 0.6), max(int(H * 0.008), 3)
+        bar = f"m 0 0 l {bw} 0 {bw} {bh} 0 {bh}"
+        x, t0 = (W - bw) / 2, a + 0.12
         events.append((t0, b, "Plate", f"{{\\an7\\pos({x:.0f},{y:.0f})\\1a&HB0&\\c&H00FFFFFF\\fad(150,150)\\p1}}{bar}", 3))
-    events.append((t0, b, "Plate", f"{{\\an7\\pos({x:.0f},{y:.0f})\\c{accent}\\fscx0\\t(0,{700 if share is not None else 350},0.4,"
-                   f"\\fscx{100 if share is None else share})\\fad(0,150)\\p1}}{bar}", 4))
-    y += bh + H * 0.012
+        events.append((t0, b, "Plate", f"{{\\an7\\pos({x:.0f},{y:.0f})\\c{accent}\\fscx0\\t(0,700,0.4,\\fscx{share})\\fad(0,150)\\p1}}{bar}", 4))
+        y += bh + H * 0.012
     if note:
         face, fs = "MB Montserrat Medium", H * 0.026
         fs *= min(avail / text_width(note, "MB Montserrat Medium", fs), 1)
@@ -301,6 +308,7 @@ def fact_events(a: float, b: float, text: str, note: str, frames: list[str], fon
     return events, int(y)
 
 
+SPLIT = 0.46  # картинка до этой доли кадра — «экран пополам» (titles.TOP_SHARE)
 ROW_HEIGHT = 1.04  # высота строки в размерах шрифта
 APPEAR = ("pop", "editorial", "rise", "blur")  # слово появляется, когда звучит; в остальных строка видна сразу
 SERIF_FONT, SERIF_K = "MB Cormorant Italic", 2.1  # главное слово «журнального» стиля: шрифт и во сколько раз крупнее
@@ -333,11 +341,10 @@ def write_ass(path, lines: list[list], opt, W: int, H: int, keywords: dict | Non
     anim = opt.sub_anim if opt.sub_anim in ANIMATIONS else "clean"
     caps = opt.sub_style == "caps"
     # фона и размытого ореола нет: только контур по буквам, иначе белый текст пропадает на светлом кадре
-    edge = "FFFFFF" if dark else "000000"
+    rim = "FFFFFF" if dark else "000000"
     border, edge_alpha = (1.5 * k, "00") if anim in ("pop", "slam") else (0.6 * k, "38")
     bold = -int(font in styles.BOLD)
     spacing = round((0.5 if caps and font.endswith("Light") else 0.1) * k, 1)  # тонкий капс с разрядкой читается лучше
-    margin_v = 0 if opt.sub_pos == "center" else int(45 * k)
     head = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {W}
@@ -347,7 +354,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{font},{size:.0f},{primary},{accent},&H{edge_alpha}{edge},&H90000000,{bold},0,0,0,100,100,{spacing},0,1,{border:.1f},0,5,0,0,0,1
+Style: Default,{font},{size:.0f},{primary},{accent},&H{edge_alpha}{rim},&H90000000,{bold},0,0,0,100,100,{spacing},0,1,{border:.1f},0,5,0,0,0,1
 Style: Plate,{font},{size:.0f},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,{bold},0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
 
 [Events]
@@ -385,10 +392,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 rows.append([])
             rows[-1].append(j)
         height = sum(max(sizes[i] for i in row) * ROW_HEIGHT for row in rows)
-        top = {"top": margin_v, "center": (H - height) / 2}.get(opt.sub_pos, H - margin_v - height)
+        low = H - edge(W, H, "bottom") - height
+        top = {"top": edge(W, H, "top"), "center": min((H - height) / 2, low)}.get(opt.sub_pos, low)
         under = max((y for a, b, y in blocked if a < line_end and b > line_start), default=0) + 6 * k
         if under > 6 * k and top < under:  # сразу под картинкой — лицо, поэтому верхние субтитры уходят вниз кадра
-            top = under if opt.sub_pos == "center" and under + height < H * 0.8 else H - int(45 * k) - height
+            # высокий блок не помещается между картинкой и описанием Instagram — на картинку всё равно не залезает
+            top = min(under if opt.sub_pos == "center" else max(low, under), H - height)
+        middle = (line_start + line_end) / 2
+        if any(a <= middle < b and y >= int(H * SPLIT) for a, b, y in blocked):  # экран пополам: лицо съехало вниз, свободно только на стыке, над головой
+            top = min(under, H - height)
 
         left = W * 0.08 if anim == "editorial" else None
         for j, (w, (x, y)) in enumerate(zip(line, _place(shown, rows, fonts, sizes, spacing, W, top, left))):

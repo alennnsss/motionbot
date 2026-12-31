@@ -94,7 +94,7 @@ async def main():
     db.set_blocked(8, True)
     await call(8, "GET", "/api/state", 403)
     catalog = await call(1, "GET", "/api/catalog")
-    assert len(catalog["templates"]) == 8 and all((bot.PREVIEWS_DIR / "templates" / f"{t['key']}.mp4").exists() for t in catalog["templates"])
+    assert len(catalog["templates"]) == len(bot.templates.TEMPLATES) and all((bot.PREVIEWS_DIR / "templates" / f"{t['key']}.mp4").exists() for t in catalog["templates"])
 
     # загрузка: слишком тяжёлое, не видео, не с того места; обрыв посередине продолжается
     await call(1, "POST", f"/api/upload?offset=0&size={300 << 20}", 413, data=b"x")
@@ -201,7 +201,7 @@ async def main():
     options = editor.EditOptions()
     bot.use_template(1, options, "expert")
     editor.auto_setup(s.workdir / "input.mp4", s.workdir, options, 6, False, lambda t: None, [])
-    assert options.sub_anim == "clean" and options.sub_font == "Inter Tight" and options.hook_style == "cover" and options.auto == "done"
+    assert options.sub_anim == "clean" and options.sub_font == "Inter Tight" and options.hook_style == "behind" and options.auto == "done"
 
     # приложение открывается из чата: /start, /app и кнопка меню
     for n, text in enumerate(("/start", "/app", bot.BTN_APP)):

@@ -319,17 +319,17 @@ def onoff(flag: bool) -> str:
 # Меню: на первом экране только главное, остальное по группам
 LABELS = {
     "music": "🎵 Музыка", "sfx": "💨 Звуковые эффекты (вжухи)", "audio_clean": "🎙 Чистый звук",
-    "ai_plan": "🎬 Перебивки по смыслу (ИИ)", "facts": "🗓 Даты и названия крупно (ИИ)",
+    "ai_plan": "🎬 Перебивки по смыслу (ИИ)", "facts": "🗓 Даты, цифры и названия (ИИ)",
     "term_images": "🧠 Картинки к словам (Python, Алматы…)", "photos": "🖼 Мои фото или поиск",
     "hook": "🪝 Заголовок или начальный слайд", "cta": "🏁 Финальный слайд", "fades": "✨ Плавное начало и конец",
     "cut_silence": "✂️ Убрать паузы", "remove_fillers": "🧹 Убрать «э-э», «ну»", "smart_cut": "🤖 Оставить лучший момент",
-    "color": "🎨 Цветокоррекция", "reframe": "🎯 Кадр по человеку (горизонтальное видео)",
+    "color": "🎨 Цветокоррекция", "punch": "🔍 Менять крупность кадра", "reframe": "🎯 Кадр по человеку (горизонтальное видео)",
 }
 GROUPS = {
     "sound": ("🎵 Звук", ["music", "sfx", "audio_clean"]),
     "pics": ("🖼 Картинки", ["ai_plan", "facts", "term_images", "photos"]),
     "slides": ("🎬 Начало и конец", ["hook", "cta", "fades"]),
-    "clean": ("✂️ Чистка и кадр", ["cut_silence", "remove_fillers", "smart_cut", "color", "reframe"]),
+    "clean": ("✂️ Чистка и кадр", ["cut_silence", "remove_fillers", "smart_cut", "color", "punch", "reframe"]),
 }
 
 
@@ -1447,7 +1447,7 @@ async def on_cancel(call: CallbackQuery):
 def nothing_chosen(o: editor.EditOptions) -> bool:
     return not (o.auto == "run" or o.ai_plan or o.facts or (o.sfx and o.sfx_track == "ai") or o.cut_silence or o.subtitles
                 or o.music or o.fades or o.color or o.aspect != "orig" or o.max_len or o.photos or o.remove_fillers or o.hook
-                or o.audio_clean or o.cta or o.term_images)
+                or o.audio_clean or o.cta or o.term_images or o.punch)
 
 
 @dp.callback_query(F.data.in_({"go", "auto", "again"}))

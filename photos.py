@@ -1,4 +1,7 @@
-"""Поиск фото в интернете (бесплатные и легальные источники) и подготовка картинок.
+"""Поиск фото и видео в интернете (бесплатные и легальные источники) и подготовка картинок.
+
+Pinterest сюда не добавляем: его правила запрещают хранить пины и делать из них новый контент.
+Перебивки сначала ищем среди видео Pexels и Pixabay (search_media), фото — запасной вариант.
 
 Источники по порядку:
 1. Pexels — если в .env есть PEXELS_API_KEY (бесплатный ключ, фото лучше всего подходят для роликов)
@@ -13,6 +16,7 @@ import json
 import logging
 import random
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -20,10 +24,9 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
+from PIL import Image, ImageDraw
 
-from config import FFMPEG, FONTS_DIR, PEXELS_API_KEY, PIXABAY_API_KEY
-from styles import FONTS
+from config import FFMPEG, PEXELS_API_KEY, PIXABAY_API_KEY
 
 log = logging.getLogger("motionbot.photos")
 HEADERS = {"User-Agent": "MotionBot/1.0 (telegram video editor bot)"}
@@ -79,7 +82,7 @@ def _wikimedia(query: str, n: int) -> list[str]:
     q = urllib.parse.urlencode({
         "action": "query", "format": "json", "generator": "search", "gsrnamespace": 6,
         "gsrsearch": f"{query} filetype:bitmap", "gsrlimit": n * 2,
-        "prop": "imageinfo", "iiprop": "url|size", "iiurlwidth": 1280,
+        "prop": "imageinfo", "iiprop": "url|size", "iiurlwidth": 1920,
     })
     data = _get_json(f"https://commons.wikimedia.org/w/api.php?{q}")
     pages = sorted(data.get("query", {}).get("pages", {}).values(), key=lambda p: p.get("index", 0))
@@ -88,8 +91,8 @@ def _wikimedia(query: str, n: int) -> list[str]:
 
 
 def to_jpg(src: Path, dst: Path):
-    """Любую картинку (webp, png...) приводим к jpg шириной до 1280."""
-    subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(src), "-vf", "scale='min(1280,iw)':-2",
+    """Любую картинку (webp, png...) приводим к jpg шириной до 1920."""
+    subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(src), "-vf", "scale='min(1920,iw)':-2",
                     "-frames:v", "1", "-q:v", "3", str(dst)], check=True)
 
 
@@ -164,13 +167,88 @@ def search_photos(query: str, n: int, dest: Path, start_index: int = 0, pick=Non
     return result
 
 
+# ---------- Видео-перебивки ----------
+
+CLIP_SEC = 6  # длиннее перебивки не бывают, лишнее не храним
+
+
+def _best_file(files: list[tuple[int, int, str]]) -> str | None:
+    """Самый лёгкий файл, которого хватает на 1080p; нет такого — самый крупный от 720. files: [(ширина, высота, ссылка)]."""
+    good = sorted((min(w, h), url) for w, h, url in files if url and w and h and min(w, h) >= 720)
+    return next((url for side, url in good if side >= 1080), good[-1][1] if good else None)
+
+
+def _pexels_videos(query: str, n: int) -> list[tuple[str, str]]:
+    q = urllib.parse.urlencode({"query": query, "per_page": n, "orientation": "portrait"})
+    data = _get_json(f"https://api.pexels.com/v1/videos/search?{q}", {"Authorization": PEXELS_API_KEY})
+    found = [(v["image"], _best_file([(f.get("width"), f.get("height"), f.get("link")) for f in v.get("video_files", [])]))
+             for v in data.get("videos", [])]
+    return [x for x in found if x[1]]
+
+
+def _pixabay_videos(query: str, n: int) -> list[tuple[str, str]]:
+    # фильтра по ориентации у видео нет: просим больше и ставим вертикальные вперёд
+    q = urllib.parse.urlencode({"key": PIXABAY_API_KEY, "q": query, "per_page": 50, "video_type": "film", "safesearch": "true"})
+    found = []
+    for hit in _get_json(f"https://pixabay.com/api/videos/?{q}").get("hits", []):
+        files = [f for f in hit["videos"].values() if f.get("url")]
+        url = _best_file([(f["width"], f["height"], f["url"]) for f in files])
+        if url:
+            found.append((files[0]["width"] > files[0]["height"], files[0]["thumbnail"], url))
+    return [(thumb, url) for _, thumb, url in sorted(found, key=lambda x: x[0])][:n]
+
+
+def _download_clip(url: str, out: Path) -> Path:
+    raw, part = out.with_suffix(".raw"), out.with_suffix(".part.mp4")
+    try:
+        req = urllib.request.Request(url, headers=HEADERS)
+        with urllib.request.urlopen(req, timeout=60) as r, open(raw, "wb") as f:
+            shutil.copyfileobj(r, f)
+        subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-t", str(CLIP_SEC), "-i", str(raw), "-an", "-vf",
+                        "scale='if(gt(iw,ih),-2,min(1080,iw))':'if(gt(iw,ih),min(1080,ih),-2)',fps=30,format=yuv420p",
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", str(part)], check=True, timeout=300)
+        part.rename(out)
+    finally:
+        raw.unlink(missing_ok=True)
+        part.unlink(missing_ok=True)
+    return out
+
+
+def search_media(query: str, dest: Path, key: int, pick=None) -> Path | None:
+    """Перебивка по запросу: сначала живое видео (Pexels, Pixabay), не нашлось — фото. pick сравнивает превью видео."""
+    dest.mkdir(parents=True, exist_ok=True)
+    for source in ([_pexels_videos] if PEXELS_API_KEY else []) + ([_pixabay_videos] if PIXABAY_API_KEY else []):
+        thumbs = []
+        try:
+            links = dict(source(query, POOL))
+            for i, thumb in enumerate(_fresh(list(links), CANDIDATES)):
+                try:
+                    thumbs.append((_download(thumb, dest / f"thumb_{key}_{i}.jpg"), links[thumb]))
+                except Exception as e:
+                    log.warning("Не скачалось превью %s: %s", thumb, e)
+            order = pick([p for p, _ in thumbs]) if pick and thumbs else None
+            for i in range(len(thumbs)) if order is None else order:
+                try:
+                    out = _download_clip(thumbs[i][1], dest / f"clip_{key}.mp4")
+                    log.info("Видео по запросу «%s» взял из %s", query, source.__name__)
+                    return out
+                except Exception as e:
+                    log.warning("Не скачалось видео %s: %s", thumbs[i][1], e)
+        except Exception as e:
+            log.warning("Поиск видео (%s) не сработал: %s", source.__name__, re.sub(r"key=[^&\s]+", "key=…", str(e)))
+        finally:
+            for path, _ in thumbs:
+                path.unlink(missing_ok=True)
+    return next(iter(search_photos(query, 1, dest, key, pick)), None)
+
+
 # ---------- Картинки к словам (C++, Python, Алматы...) ----------
 
 def _wikipedia_images(query: str, lang: str) -> list[str]:
     """Главные картинки статей Википедии: логотип языка, фото города, портрет человека."""
     q = urllib.parse.urlencode({
         "action": "query", "format": "json", "generator": "search", "gsrsearch": query, "gsrlimit": 3,
-        "prop": "pageimages", "piprop": "thumbnail", "pithumbsize": 900,
+        "prop": "pageimages", "piprop": "thumbnail", "pithumbsize": 1600,
     })
     data = _get_json(f"https://{lang}.wikipedia.org/w/api.php?{q}")
     pages = sorted(data.get("query", {}).get("pages", {}).values(), key=lambda p: p.get("index", 0))
@@ -220,15 +298,7 @@ def term_image(query: str, cache_dir: Path, pick=None) -> Path | None:
     return None
 
 
-# ---------- Карточки для показа поверх видео ----------
-
-ACCENT = (47, 107, 255)
-CARD_BG = (18, 24, 44)
-
-
-def _font(size: int):
-    return ImageFont.truetype(str(FONTS_DIR / FONTS[0][2]), max(size, 10))
-
+# ---------- Помощники для карточек (motion.py), титров и слайдов ----------
 
 def _rounded(img: Image.Image, radius: int) -> Image.Image:
     mask = Image.new("L", img.size, 0)
@@ -251,86 +321,7 @@ def _contain(img: Image.Image, w: int, h: int) -> Image.Image:
 
 
 def _is_logo(img: Image.Image) -> bool:
-    """Логотип: прозрачный фон или маленькая картинка. Его не растягиваем, а ставим на тёмную плашку."""
+    """Логотип: прозрачный фон или маленькая картинка. Его не растягиваем, а ставим на ровный фон."""
     if img.mode == "RGBA" and img.getchannel("A").getextrema()[0] < 250:
         return True
     return max(img.size) < 360
-
-
-def _pill(draw: ImageDraw.ImageDraw, text: str, x: int, y: int, size: int, anchor: str = "rb"):
-    """Синяя подпись-«таблетка», как в примерах монтажа."""
-    font = _font(size)
-    tw = draw.textlength(text, font=font)
-    pad_x, pad_y = size * 0.6, size * 0.35
-    w, h = tw + pad_x * 2, size + pad_y * 2
-    left = {"rb": x - w, "lb": x, "mb": x - w / 2, "lt": x, "mt": x - w / 2}[anchor]
-    top = y - h if anchor.endswith("b") else y
-    draw.rounded_rectangle((left, top, left + w, top + h), h / 2, fill=ACCENT + (255,))
-    draw.text((left + w / 2, top + h / 2), text, font=font, fill="white", anchor="mm")
-
-
-def make_card(src: Path, dst: Path, W: int, H: int, style: str, label: str = "") -> None:
-    """Готовит картинку для показа поверх видео (png с прозрачностью нужного размера).
-
-    card — карточка со скруглёнными углами вверху кадра; top — на всю ширину в верхней половине;
-    full — на весь экран; behind — за человеком: низ кадра закроет сам ролик (bgswap.DESK), поэтому фото стоит сверху.
-    """
-    img = Image.open(src)
-    img = img.convert("RGBA")
-    logo = _is_logo(img)
-    label = label.strip()
-
-    if style == "behind" and not logo:
-        out = Image.new("RGBA", (W, H), (0, 0, 0, 255))
-        pic = _cover(img, W, int(H * 0.74)).convert("RGB")  # чуть мягче и темнее, как фон не в фокусе: человек отделяется
-        out.paste(ImageEnhance.Brightness(pic.filter(ImageFilter.GaussianBlur(W / 480))).enhance(0.88), (0, 0))
-        out.save(dst)
-        return
-
-    if style in ("full", "behind"):
-        if logo:
-            out = Image.new("RGBA", (W, H), CARD_BG + (255,))
-            pic = _contain(img, int(W * 0.6), int(H * 0.35))
-            out.alpha_composite(pic, ((W - pic.width) // 2, int(H * 0.3 - pic.height / 2)))
-        else:
-            out = _cover(img, W, H)
-        if label:
-            _pill(ImageDraw.Draw(out), label, int(W * 0.06), int(H * 0.06), int(H * 0.03), "lt")
-        out.save(dst)
-        return
-
-    if style == "top":
-        h = int(H * 0.46)
-        if logo:
-            out = Image.new("RGBA", (W, h), CARD_BG + (255,))
-            pic = _contain(img, int(W * 0.5), int(h * 0.6))
-            out.alpha_composite(pic, ((W - pic.width) // 2, (h - pic.height) // 2))
-        else:
-            out = _cover(img, W, h)
-        d = ImageDraw.Draw(out)
-        d.rectangle((0, h - max(H // 300, 3), W, h), fill=ACCENT + (255,))
-        if label:
-            _pill(d, label, W // 2, h - int(H * 0.02), int(H * 0.027), "mb")
-        out.save(dst)
-        return
-
-    # card
-    cw = int(W * 0.86) // 2 * 2
-    if logo:
-        ch = int(cw * 0.34)
-        out = Image.new("RGBA", (cw, ch), CARD_BG + (240,))
-        pic = _contain(img, int(ch * 0.62), int(ch * 0.62))
-        d = ImageDraw.Draw(out)
-        if label:  # логотип слева, крупная подпись справа (как «C++ курс» в примере)
-            out.alpha_composite(pic, (int(ch * 0.2), (ch - pic.height) // 2))
-            d.text((int(ch * 0.2) + pic.width + int(ch * 0.16), ch // 2), label, font=_font(int(ch * 0.3)),
-                   fill="white", anchor="lm")
-        else:
-            out.alpha_composite(pic, ((cw - pic.width) // 2, (ch - pic.height) // 2))
-    else:
-        aspect = min(max(img.width / img.height, 1.15), 1.7)
-        ch = min(int(cw / aspect), int(H * 0.34))
-        out = _cover(img, cw, ch)
-        if label:
-            _pill(ImageDraw.Draw(out), label, cw - int(ch * 0.05), ch - int(ch * 0.05), int(H * 0.025))
-    _rounded(out, int(cw * 0.045)).save(dst)

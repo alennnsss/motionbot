@@ -160,7 +160,7 @@ async def main():
     s.stop_waiting()
     # шаблон дизайна: один вопрос с видео, вид ставится целиком, кнопка показывает выбранный
     [(name, m)] = [x for x in await press(2, "template") if x[0].startswith("Send")]
-    assert name == "SendAnimation" and "8. Плакат" in m.caption and len(m.caption) <= 1024, m
+    assert name == "SendAnimation" and f"{len(bot.templates.TEMPLATES)}. Мотивация" in m.caption and len(m.caption) <= 1024, m
     await press(2, "ans:template:1")
     assert (s.options.template, s.options.sub_anim, s.options.cta_style) == ("Хайп", "pop", "follow") and not s.quiz
     assert any("Хайп" in k.text for row in bot.main_menu(s.options).inline_keyboard for k in row)
@@ -168,9 +168,9 @@ async def main():
     [mine] = db.user_templates(2)
     s.options.sub_anim = "none"
     await press(2, "template")
-    await press(2, "ans:template:8")  # свой шаблон — после восьми готовых
+    await press(2, f"ans:template:{len(bot.templates.TEMPLATES)}")  # свой шаблон — после готовых
     assert s.options.template == mine["title"] and s.options.sub_anim == "pop", s.options
-    assert "Приложение, шаблоны" in (await say(2, "/news"))[0][1].text
+    assert bot.news.NEWS[0][1] in (await say(2, "/news"))[0][1].text
     s.options.cta = s.options.hook = False
     s.options.max_len = 45
     await press(2, "cycle:max_len")

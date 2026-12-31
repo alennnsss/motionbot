@@ -54,14 +54,14 @@ for W, H in ((720, 1280), (1080, 1920), (1080, 1080), (1080, 1350)):
 # заголовок и нижние субтитры: рисуем каждый вариант и ищем его непрозрачные пиксели (затемнение кадра не мешает) там, где стоят субтитры
 W, H = 720, 1280
 person = Image.new("RGB", (W, H), "#667788")
-for size in ("M", "XL"):
-    opt = editor.EditOptions(sub_size=size)
-    subs.write_ass(T / "s.ass", LINES, opt, W, H)
-    top, bottom = min(b[2] for b in boxes(T / "s.ass")), max(b[3] for b in boxes(T / "s.ass"))
-    clash = {}
+for size in ("M", "L", "XL"):
+    opt, clash = editor.EditOptions(sub_size=size), {}
     for key, (name, n) in titles.INTROS.items():
         if key in titles.FULL_SCREEN or (size == "XL" and key in titles.LOW):  # на время этих субтитров нет
             continue
+        split = [(0, 99, int(H * titles.TOP_SHARE))] if key == "photo_split" else []  # так же делает editor
+        subs.write_ass(T / "s.ass", LINES, opt, W, H, blocked=split)
+        top, bottom = min(b[2] for b in boxes(T / "s.ass")), max(b[3] for b in boxes(T / "s.ass"))
         sc = titles.Scene(W=W, H=H, text="Три ошибки новичков, которые съедают деньги", accent="#FFD24A", photos=[person] * n, frames=[person] * 6)
         draw = getattr(titles, f"i_{key}")(sc)
         busy = max(sum(v for a, v in enumerate(draw(t).crop((int(W * 0.1), int(top), int(W * 0.9), int(bottom))).getchannel("A").histogram())
@@ -70,6 +70,29 @@ for size in ("M", "XL"):
             clash[key] = round(busy, 2)
     print(size, "заголовки на месте нижних субтитров:", clash or "нет")
     assert not clash, clash
+
+# вертикальный ролик: субтитры и текст фактов не попадают под шапку (14%) и описание (35%) Instagram
+for W, H in ((720, 1280), (1080, 1920)):
+    for pos in ("top", "center", "bottom"):
+        for anim in subs.ANIMATIONS:
+            subs.write_ass(T / "s.ass", LINES, editor.EditOptions(sub_pos=pos, sub_anim=anim, sub_size="L"), W, H)
+            for _, _, top, bottom in boxes(T / "s.ass"):
+                assert top >= H * 0.14 and bottom <= H * 0.655, (W, H, pos, anim, top / H, bottom / H)
+
+# смена крупности: каждая вторая фраза, но не во время маски человека и не под заголовком
+sents = [{"i": i, "start": i * 2.0, "end": i * 2.0 + 1.8, "text": "x"} for i in range(6)]
+assert editor.punch_spans(sents, 0, 12, [(6.5, 7.0)], 2.6) == [(10.0, 11.8)], editor.punch_spans(sents, 0, 12, [(6.5, 7.0)], 2.6)
+
+# видео-перебивки: вертикальные вперёд, файл — самый лёгкий из тех, кого хватает на 1080p
+size = lambda w, h, u: {"width": w, "height": h, "url": u, "thumbnail": u + ".jpg"}
+photos._get_json = lambda url, headers=None: {"hits": [
+    {"videos": {"large": size(3840, 2160, "wide4k"), "medium": size(1920, 1080, "wide")}},
+    {"videos": {"large": size(2160, 3840, "tall4k"), "medium": size(1080, 1920, "tall"), "tiny": size(540, 960, "tiny")}},
+    {"videos": {"large": size(0, 0, ""), "tiny": size(540, 960, "small")}}]}
+assert photos._pixabay_videos("x", 5) == [("tall4k.jpg", "tall"), ("wide4k.jpg", "wide")], photos._pixabay_videos("x", 5)
+photos._get_json = lambda url, headers=None: {"videos": [{"image": "t.jpg", "video_files": [
+    {"width": None, "height": None, "link": "hls"}, {"width": 1080, "height": 1920, "link": "hd"}, {"width": 540, "height": 960, "link": "sd"}]}]}
+assert photos._pexels_videos("x", 5) == [("t.jpg", "hd")]
 
 # один и тот же запрос: фото разные и внутри ролика, и между роликами
 pool = [f"https://x/{i}.jpg" for i in range(20)]

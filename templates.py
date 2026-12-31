@@ -9,24 +9,39 @@ import subs
 
 # настройки, из которых состоит дизайн: их меняет шаблон и сохраняет «Мой шаблон»
 FIELDS = ("subtitles", "sub_font", "sub_color", "sub_hl_color", "sub_size", "sub_style", "sub_anim", "sub_words", "sub_pos",
-          "sub_keywords", "hook", "hook_style", "cta", "cta_style", "cta_bg", "color", "color_preset", "photo_style")
+          "sub_keywords", "sub_emotions", "punch", "hook", "hook_style", "cta", "cta_style", "cta_bg", "color", "color_preset",
+          "photo_style")
 
 
-def _look(preset: str, hook: str, cta: str, color: str, bg: str = "black", photo: str = "card", **extra) -> dict:
-    return {**subs.PRESETS[preset][1], "subtitles": True, "sub_keywords": True, "hook": True, "hook_style": hook,
-            "cta": True, "cta_style": cta, "cta_bg": bg, "color": True, "color_preset": color, "photo_style": photo, **extra}
+def _look(preset: str, hook: str, cta: str, color: str, photo: str, accent: str = "", bg: str = "black", **extra) -> dict:
+    """Спокойная основа: один акцентный цвет, без прыгающих эмоций. Разноцветные слова в каждой строке выдают автомонтаж."""
+    look = {**subs.PRESETS[preset][1], "subtitles": True, "sub_keywords": True, "sub_emotions": False, "punch": True, "hook": True,
+            "hook_style": hook, "cta": True, "cta_style": cta, "cta_bg": bg, "color": True, "color_preset": color, "photo_style": photo}
+    return {**look, **({"sub_hl_color": accent} if accent else {}), **extra}
 
 
 # ключ: (название, для чего, настройки). Новый шаблон — строка здесь, потом tools/make_previews.py
 TEMPLATES = {
-    "expert": ("Эксперт", "Советы и разборы", _look("clean", "cover", "card", "bright")),
-    "hype": ("Хайп", "Громкие заявления, мотивация", _look("pop", "big_type", "follow", "bright", photo="top")),
-    "sale": ("Продажи", "Товары, акции, услуги", _look("fill", "notify", "marquee", "bright", "blue")),
-    "story": ("История", "Случаи из жизни, кейсы", _look("rise", "chat", "comment", "warm")),
-    "cinema": ("Кино", "Влоги, путешествия", _look("blur", "letters", "letters", "cinema", photo="full")),
-    "magazine": ("Журнал", "Мода, красота, интерьер", _look("editorial", "marker", "shrink", "warm")),
-    "minimal": ("Минимал", "Спокойный деловой ролик", _look("weight", "search", "circle", "cold", "white")),
-    "poster": ("Плакат", "Короткие тезисы, реклама", _look("slam", "curtain", "curtain", "bw", "yellow", "full")),
+    "expert": ("Эксперт", "Советы и разборы: экран пополам, человек снизу", _look("clean", "behind", "card", "bright", "top")),
+    "hype": ("Хайп", "Громкие заявления, быстрый темп", _look("pop", "big_type", "follow", "bright", "full", sub_emotions=True)),
+    "sale": ("Продажи", "Товары, акции, услуги", _look("clean", "photo_split", "split", "bright", "top", "orange", sub_font="Montserrat")),
+    "story": ("История", "Случаи из жизни, кейсы", _look("rise", "photo_print", "freeze", "warm", "full")),
+    "cinema": ("Кино", "Атмосферный ролик, плавные субтитры", _look("blur", "letters", "letters", "cinema", "full", punch=False)),
+    "magazine": ("Журнал", "Мода, красота, интерьер", _look("editorial", "cover", "shrink", "warm", "card", punch=False)),
+    "minimal": ("Минимал", "Белые субтитры и ничего лишнего",
+                _look("clean", "behind", "big_type", "bright", "top", "white", "white", sub_keywords=False)),
+    "poster": ("Плакат", "Короткие тезисы, реклама", _look("slam", "curtain", "curtain", "bright", "full", bg="yellow")),
+    "podcast": ("Подкаст", "Интервью и длинные мысли, слова по центру",
+                _look("fill", "photo_split", "freeze", "cinema", "top", "gold", sub_pos="center")),
+    "talk": ("Разговор", "Как видеозвонок другу: почти без эффектов",
+             _look("clean", "marker", "freeze", "bright", "card", "white", punch=False, sub_keywords=False)),
+    "lesson": ("Обучение", "Уроки и инструкции по шагам", _look("fill", "marker", "comment", "bright", "top", "lime")),
+    "news": ("Новости", "Разбор событий, факты, цифры", _look("weight", "photo_full", "photo", "cold", "top", "cyan")),
+    "estate": ("Недвижимость", "Дома, ремонт, стройка: много картинки",
+               _look("clean", "photo_full", "photo", "warm", "full", "beige", sub_font="Geologica")),
+    "travel": ("Путешествия", "Места, влоги, события", _look("rise", "photo_reel", "grid", "bright", "full", "white", sub_font="Onest")),
+    "food": ("Еда", "Кафе, рецепты, доставка", _look("editorial", "iris", "photo", "warm", "full", "gold")),
+    "drive": ("Мотивация", "Чёрно-белый кадр и крупные слова", _look("slam", "big_type", "big_type", "bw", "full", "white", sub_size="L")),
 }
 
 

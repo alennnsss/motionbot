@@ -277,6 +277,7 @@ FIELDS = {
     "sub_hl_color": "цвет подсветки слов, как sub_color",
     "sub_keywords": "bool — выделять важные слова цветом",
     "sub_emotions": "bool — анимировать эмоциональные слова (радость прыгает, злость дрожит, любовь бьётся)",
+    "punch": "bool — смена крупности кадра на каждой второй фразе (наезд на лицо)",
     "remove_fillers": "bool — вырезать слова-паразиты (э-э, ну, короче)",
     "audio_clean": "bool — убрать шум и выровнять громкость голоса",
     "hook": "bool — заголовок в первые секунды",
@@ -522,7 +523,7 @@ def clean_plan(data: dict, sents: list[dict]) -> dict:
 # ---------- 2в. «ИИ смонтирует всё сам»: настройки, музыка, вжухи ----------
 
 AUTO_FIELDS = ["cut_silence", "remove_fillers", "subtitles", "sub_keywords", "sub_emotions", "audio_clean",
-               "color", "color_preset", "fades", "aspect", "reframe", "max_len", "hook", "hook_text", "hook_style", "cta", "cta_text", "cta_style", "cta_bg",
+               "punch", "color", "color_preset", "fades", "aspect", "reframe", "max_len", "hook", "hook_text", "hook_style", "cta", "cta_text", "cta_style", "cta_bg",
                "ai_plan", "facts", "music_volume", "sfx_volume"]  # музыка и вжухи есть всегда
 
 AUTO_SYSTEM = (
@@ -581,14 +582,16 @@ def clean_auto(data: dict, options) -> dict:
 
 
 def key_facts(sents: list[dict]) -> list[list]:
-    """Даты, цены, цифры и названия, которые зрителю легче понять, увидев. [[номер фразы, слово, текст, пояснение]]"""
+    """Даты, цены, цифры и названия, которые зрителю легче понять, увидев. [[номер фразы, слово, текст, пояснение, статья Википедии или ""]]"""
     data = ask_json(
         "Ты монтажёр Reels. Найди в речи то, что зрителю нужно УВИДЕТЬ текстом, чтобы понять и запомнить: даты, цены, "
         "важные цифры, названия компаний, мест, продуктов, имена, термины. Обычно одно на 5-8 секунд, повторы не бери. "
         "Для каждого дай: phrase — номер фразы, word — слово ровно как во фразе, в момент которого показать, text — "
         "крупный текст до 22 знаков («12 мая 1947», «70% выручки»), note — пояснение до 30 знаков только из сказанного "
-        "или пустая строка. Язык ролика, ничего не выдумывай. Если показывать нечего — пустой список. "
-        "Ответь JSON: {\"facts\": [{\"phrase\": 0, \"word\": \"...\", \"text\": \"...\", \"note\": \"...\"}]}.",
+        "или пустая строка, query — только для названия, бренда, технологии, места, продукта или человека: точное название "
+        "статьи в английской Википедии («C++», «Almaty»), вместо голого текста зритель увидит картинку; для даты, цены и "
+        "цифры — пустая строка. Язык ролика, ничего не выдумывай. Если показывать нечего — пустой список. "
+        "Ответь JSON: {\"facts\": [{\"phrase\": 0, \"word\": \"...\", \"text\": \"...\", \"note\": \"...\", \"query\": \"...\"}]}.",
         _scene(sents, [])["user"])
     return clean_facts(data, sents)
 
@@ -599,7 +602,7 @@ def clean_facts(data: dict, sents: list[dict]) -> list[list]:
         if (isinstance(it, dict) and isinstance(it.get("phrase"), int) and it["phrase"] in ids
                 and isinstance(it.get("text"), str) and 0 < len(it["text"].strip()) <= 32):
             result.append([it["phrase"], str(it.get("word") or "").strip(), it["text"].strip(),
-                           str(it.get("note") or "").strip()[:40]])
+                           str(it.get("note") or "").strip()[:40], str(it.get("query") or "").strip()[:80]])
     return result[:12]
 
 
@@ -741,7 +744,7 @@ def keywords(lines: list[str]) -> list[tuple[int, str, str]]:
     эмоция — ключ subs.EMOTIONS или "" для обычного ключевого слова."""
     numbered = "\n".join(f"{i}: {t}" for i, t in enumerate(lines))
     data = ask_json(
-        "Ты делаешь субтитры для Reels. В каждой второй-третьей строке выбери ОДНО самое важное слово (как написано "
+        "Ты делаешь субтитры для Reels. Примерно в каждой четвёртой строке выбери ОДНО самое важное слово (как написано "
         "в строке). Не выбирай служебные слова. "
         "Отдельно отметь слова, которые несут сильную эмоцию, и укажи её: joy (радость, восторг, «круто», «ура»), "
         "surprise (удивление, шок, «вау», «представьте»), anger (злость, возмущение, «бесит»), "

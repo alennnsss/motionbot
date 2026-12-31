@@ -28,21 +28,21 @@ with tempfile.TemporaryDirectory() as tmp:
         assert 6.5 < dur < 7.5, (style, dur)  # 4 сек ролика + 3 сек финального слайда
         print("ok", style, f"{dur:.1f} сек", notes)
 
-    # вперемешку: за человеком (маска), на весь экран, карточка, сверху (видео) + вжух на каждое появление
+    # вперемешку: за человеком (маска), на весь экран, карточка, сверху (видео) + вжух не чаще раза в 5 секунд
     wd = T / "mix"
     wd.mkdir()
     o = editor.EditOptions(aspect="9:16", photos=True, photo_mode="mix", sfx=True,
                            photo_files=[[str(T / "tall.jpg"), ""]] * 3 + [[str(T / "clip.mp4"), ""]])
     out, notes = editor.process(T / "base.mp4", wd, o)
     assert "🖼 Фото: 4 шт. (за человеком, на весь экран, карточкой, сверху)" in notes, notes
-    assert "🔊 Звуковые эффекты: 4" in notes, notes
+    assert "🔊 Звуковые эффекты: 1" in notes, notes
     print("ok mix", notes)
 
     # план ИИ без Ollama и интернета: подменяем речь, ответ ИИ и поиск фото
     editor._cached_words = lambda *a: [[0.2, 0.6, " Дом"], [0.7, 1.4, " в горах."], [2.0, 2.6, " С 1947"], [2.7, 3.5, " года."]]
     editor.ai.available = lambda: True
     editor.ai.edit_plan = lambda sents, frames=None: frames and {"broll": [[0, "full", "house"]], "cards": [[1, "с 1947 года"]]}
-    editor.photo_search.search_photos = lambda q, n, dest, k=0, pick=None: [T / "tall.jpg"]
+    editor.photo_search.search_media = lambda q, dest, k, pick=None: T / "tall.jpg"
     wd = T / "plan"
     wd.mkdir()
     out, notes = editor.process(T / "base.mp4", wd, editor.EditOptions(aspect="9:16", subtitles=True, ai_plan=True))
@@ -100,6 +100,17 @@ with tempfile.TemporaryDirectory() as tmp:
     small = editor.shrink(out, 0.5)
     assert small.stat().st_size < 0.6 * 1024 * 1024, small.stat().st_size
     print("ok слайды и даты", notes)
+
+    # название из речи — картинкой с подписью, а не голым текстом; картинки нет — ничего
+    editor.ai.key_facts = lambda sents: editor.ai.clean_facts(
+        {"facts": [{"phrase": 1, "word": "Построен", "text": "C++", "query": "C++"}]}, sents)
+    for found, wd in ((T / "logo.png", T / "name"), (None, T / "name_none")):
+        wd.mkdir()
+        editor.photo_search.term_image = lambda *a: found
+        out, notes = editor.process(T / "long.mp4", wd, editor.EditOptions(aspect="9:16", facts=True, punch=True))
+        assert ("🖼 Названия с картинкой: C++" in notes) == bool(found), notes
+        assert not (wd / "subs.ass").exists() and any("Смена крупности" in n for n in notes), notes
+    print("ok названия", notes)
 
     # ИИ недоступен и речи нет: ролик всё равно собирается
     editor.ai.available = lambda: False

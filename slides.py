@@ -137,10 +137,10 @@ def count_frames(text: str, n: int = 12) -> list[str]:
 
 def fact_shade(dst: Path, W: int, bottom: int) -> Path:
     """Мягкое затемнение верха кадра под фактом вместо плашки: белый текст читается и на светлой стене."""
-    h = int(bottom * 1.6) // 2 * 2
+    h = int(bottom * 1.3) // 2 * 2
     ramp = [min(max((h - y) / (h - bottom * 0.8), 0), 1) for y in range(h)]
     alpha = Image.new("L", (1, h))
-    alpha.putdata([int(165 * r * r * (3 - 2 * r)) for r in ramp])
+    alpha.putdata([int(145 * r * r * (3 - 2 * r)) for r in ramp])
     out = Image.new("RGBA", (W, h), "#000000")
     out.putalpha(alpha.resize((W, h)))
     out.save(dst)
