@@ -50,6 +50,12 @@ conn.executescript(
         data    TEXT,       -- JSON, собирает и читает bot.save_session / bot.current
         saved   TEXT
     );
+    CREATE TABLE IF NOT EXISTS user_templates (   -- свои шаблоны дизайна клиента
+        id      INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        title   TEXT,
+        data    TEXT        -- JSON с настройками templates.FIELDS
+    );
     """
 )
 
@@ -66,7 +72,8 @@ for _name, _type in [("username", "TEXT"), ("first_name", "TEXT"), ("created", "
         conn.execute(f"ALTER TABLE users ADD COLUMN {_name} {_type}")
 _cols = {r["name"] for r in conn.execute("PRAGMA table_info(videos)")}
 for _name, _type in [("chat_id", "INTEGER"), ("charge", "TEXT DEFAULT ''"),  # чтобы после перезапуска вернуть попытку
-                     ("file_id", "TEXT")]:  # готовый ролик в Telegram, для «Мои ролики»
+                     ("file_id", "TEXT"),  # готовый ролик в Telegram, для «Мои ролики»
+                     ("thumb_id", "TEXT")]:  # его обложка, для архива в приложении
     if _name not in _cols:
         conn.execute(f"ALTER TABLE videos ADD COLUMN {_name} {_type}")
 if _new_free_at:  # у старых пользователей берём дату их бесплатного видео; если её нет, лимит обновится сразу
@@ -182,12 +189,16 @@ def add_scratch(user_id: int, amount: int):
     conn.commit()
 
 
-def save_payment(user_id: int, product: str, stars: int, charge_id: str):
+def save_payment(user_id: int, product: str, stars: int, charge_id: str) -> bool:
+    """False — эта оплата уже записана: после сбоя Telegram присылает то же сообщение ещё раз."""
+    if conn.execute("SELECT 1 FROM payments WHERE charge_id = ?", (charge_id,)).fetchone():
+        return False
     conn.execute(
         "INSERT INTO payments (user_id, product, stars, charge_id, created) VALUES (?, ?, ?, ?, ?)",
         (user_id, product, stars, charge_id, datetime.now().isoformat(timespec="seconds")),
     )
     conn.commit()
+    return True
 
 
 # ---------- словарь имён и слов для распознавания речи ----------
@@ -254,10 +265,11 @@ def take_interrupted() -> list[sqlite3.Row]:
     return rows
 
 
-def finish_video(video_id: int, error: str | None = None, file_id: str | None = None, options: str | None = None):
+def finish_video(video_id: int, error: str | None = None, file_id: str | None = None, options: str | None = None,
+                 thumb_id: str | None = None):
     """options — настройки после монтажа: в них видно, что выбрал ИИ."""
-    conn.execute("UPDATE videos SET status = ?, error = ?, file_id = ?, options = COALESCE(?, options) WHERE id = ?",
-                 ("error" if error else "done", error, file_id, options, video_id))
+    conn.execute("UPDATE videos SET status = ?, error = ?, file_id = ?, thumb_id = ?, options = COALESCE(?, options) WHERE id = ?",
+                 ("error" if error else "done", error, file_id, thumb_id, options, video_id))
     conn.commit()
 
 
@@ -268,8 +280,31 @@ def last_options(user_id: int) -> dict:
     return json.loads(row["options"] or "{}") if row else {}
 
 
-def my_videos(user_id: int) -> list[sqlite3.Row]:
-    return query("SELECT * FROM videos WHERE user_id = ? AND file_id IS NOT NULL ORDER BY id DESC LIMIT 10", (user_id,))
+def my_videos(user_id: int, limit: int = 10) -> list[sqlite3.Row]:
+    return query("SELECT * FROM videos WHERE user_id = ? AND file_id IS NOT NULL ORDER BY id DESC LIMIT ?", (user_id, limit))
+
+
+# ---------- свои шаблоны дизайна ----------
+
+MAX_TEMPLATES = 10
+
+
+def user_templates(user_id: int) -> list[sqlite3.Row]:
+    return query("SELECT * FROM user_templates WHERE user_id = ? ORDER BY id DESC", (user_id,))
+
+
+def add_template(user_id: int, title: str, data: str) -> bool:
+    """False — уже сохранено MAX_TEMPLATES."""
+    if len(user_templates(user_id)) >= MAX_TEMPLATES:
+        return False
+    conn.execute("INSERT INTO user_templates (user_id, title, data) VALUES (?, ?, ?)", (user_id, title, data))
+    conn.commit()
+    return True
+
+
+def del_template(user_id: int, template_id: int):
+    conn.execute("DELETE FROM user_templates WHERE user_id = ? AND id = ?", (user_id, template_id))
+    conn.commit()
 
 
 # ---------- реферальная программа ----------

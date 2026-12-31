@@ -16,7 +16,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from styles import COLORS, FONTS  # noqa: E402
 import bgswap  # noqa: E402
+import editor  # noqa: E402
 import subs  # noqa: E402
+import templates  # noqa: E402
 import titles  # noqa: E402
 from photos import _cover  # noqa: E402
 from config import FFMPEG  # noqa: E402
@@ -158,10 +160,59 @@ def titles_preview(person: Path, pics: list[Path]):
                        ["-c:v", "libx264", "-crf", "27", "-preset", "slow", "-pix_fmt", "yuv420p", "-movflags", "+faststart"])
 
 
+def templates_preview(person: Path):
+    """Каждый шаблон дизайна живьём: заголовок → субтитры → финал. По ролику на шаблон (приложение) и все вместе (бот)."""
+    W, H, talk = 360, 640, 2.8
+    (OUT / "templates").mkdir(exist_ok=True)
+    face = _cover(Image.open(person).convert("RGB"), W, H)
+    say = ["снимаю", "видео", "каждый", "день", "без", "монтажа"]
+    start, step = titles.INTRO_SEC, talk / len(say)
+    words = [[start + i * step, start + (i + 1) * step, w] for i, w in enumerate(say)]
+    clips = []
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(os.path.realpath(tmp))  # /var — симлинк на /private/var
+        fonts = os.path.relpath(ROOT / "fonts", tmp)
+        for key, (_, _, settings) in templates.TEMPLATES.items():
+            opt = editor.EditOptions()
+            templates.apply(opt, key, settings)
+            still = tmp / f"{key}.png"
+            face.save(still)
+            graded = tmp / f"{key}_c.png"
+            subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(still), "-vf", editor.COLOR_PRESETS[opt.color_preset],
+                            "-frames:v", "1", str(graded)], check=True)
+            frame, accent = Image.open(graded).convert("RGB"), titles.color(opt.sub_hl_color, "#FFD24A")
+            scene = dict(W=W, H=H, accent=accent, photos=[], frames=[frame] * 4)
+            head = titles.intro(opt.hook_style, titles.Scene(text="3 ошибки новичков", **scene), tmp / f"{key}_i.mkv")
+            tail = titles.outro(opt.cta_style, titles.Scene(text="Пиши «ХОЧУ» в директ", bg=titles.color(opt.cta_bg, "#111111"), **scene),
+                                tmp / f"{key}_o.mp4")
+            subs.write_ass(tmp / "s.ass", subs.build_lines(words, opt, 0, 99), opt, W, H)
+            out = OUT / "templates" / f"{key}.mp4"
+            subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-loop", "1", "-r", str(titles.FPS), "-t", f"{start + talk}", "-i", str(graded),
+                            "-i", str(head), "-i", str(tail), "-filter_complex",
+                            f"[0:v]format=yuv420p,subtitles=s.ass:fontsdir={fonts}[b];[b][1:v]overlay=eof_action=pass,setsar=1,format=yuv420p[a];"
+                            f"[2:v]setsar=1,format=yuv420p[o];[a][o]concat=n=2:v=1:a=0[v]",
+                            "-map", "[v]", "-an", "-c:v", "libx264", "-crf", "28", "-preset", "slow", "-movflags", "+faststart", str(out)],
+                           cwd=tmp, check=True)
+            clips.append(out)
+        label = "MB Montserrat"
+        cells = "".join(f"[{i}:v]scale=270:480,drawbox=0:0:270:44:black@0.55:fill,subtitles=n{i}.ass:fontsdir={fonts}[c{i}];" for i in range(len(clips)))
+        for i, (title, _, _) in enumerate(templates.TEMPLATES.values()):
+            Path(tmp, f"n{i}.ass").write_text(
+                "[Script Info]\nPlayResX: 270\nPlayResY: 480\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, Bold, "
+                f"Alignment, MarginV\nStyle: L,{label},26,&H00FFFFFF,-1,8,8\n\n[Events]\nFormat: Start, End, Style, Text\n"
+                f"Dialogue: 0:00:00.00,0:01:00.00,L,{i + 1}. {title}\n", encoding="utf-8")
+        layout = "|".join(f"{(i % 4) * 270}_{(i // 4) * 480}" for i in range(len(clips)))
+        subprocess.run([FFMPEG, "-y", "-loglevel", "error", *[x for c in clips for x in ("-i", str(c))], "-filter_complex",
+                        cells + "".join(f"[c{i}]" for i in range(len(clips))) + f"xstack=inputs={len(clips)}:layout={layout}:fill=black,format=yuv420p",
+                        "-c:v", "libx264", "-crf", "29", "-preset", "slow", "-an", "-movflags", "+faststart", str(OUT / "templates.mp4")],
+                       cwd=tmp, check=True)
+
+
 if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)
     if len(sys.argv) > 1:
         titles_preview(Path(sys.argv[1]), [Path(p) for p in sys.argv[2:]])
+        templates_preview(Path(sys.argv[1]))
     fonts_preview()
     colors_preview()
     styles_preview()

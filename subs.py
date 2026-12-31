@@ -94,7 +94,7 @@ def build_lines(words: list, opt, start: float, end: float) -> list[list]:
                       or chunk[-1][2].endswith((".", "!", "?", ",", ":", ";", "…"))):
             lines.append(chunk)
             chunk = []
-        chunk.append([w[0] - start, min(w[1], end) - start, w[2].strip()])
+        chunk.append([w[0] - start, min(w[1], end) - start, w[2].strip(), *w[3:]])  # w[3] — выделение из редактора
     if chunk:
         lines.append(chunk)
     return lines
@@ -113,6 +113,30 @@ def retime(lines: list[list], texts: list[str]) -> list[list]:
             chunk.append([at, at + step, w])
             at += step
         result.append(chunk)
+    return result
+
+
+def edited_lines(rows: list, old: list[list]) -> list[list]:
+    """Строки из редактора субтитров → слова со временем. rows: [{"i": номер строки в old или -1, "t0", "t1", "text",
+    "marks": [номера выделенных слов]}]. Время строки не трогали и слов столько же — у слов остаётся время из речи."""
+    result = []
+    for r in sorted(rows, key=lambda r: float(r["t0"])):
+        text, t0, t1 = str(r["text"]).split(), max(float(r["t0"]), 0), float(r["t1"])
+        if result and t0 < result[-1][-1][1]:  # строки не накладываются: на экране видна одна
+            t0 = result[-1][-1][1]
+        if not text or not t1 - t0 >= 0.1:  # «not >=» отсекает и NaN
+            continue
+        i = r.get("i", -1)
+        src = old[i] if isinstance(i, int) and 0 <= i < len(old) else []
+        if len(src) == len(text) and abs(src[0][0] - t0) < 0.02 and abs(src[-1][1] - t1) < 0.02:
+            line = [[w[0], w[1], word] for w, word in zip(src, text)]
+        else:
+            line = retime([[[t0, t1, ""]]], [" ".join(text)])[0]
+        marks = r.get("marks") or []
+        for j, w in enumerate(line):
+            was = src[j][3] if len(src) == len(text) and len(src[j]) > 3 else ""
+            w.append((was or True) if j in marks else "")  # эмоция от ИИ остаётся эмоцией
+        result.append(line)
     return result
 
 

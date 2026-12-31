@@ -158,6 +158,20 @@ async def main():
     await press(2, "ans:sub_color:1")
     assert s.options.sub_color == "yellow"
     s.stop_waiting()
+    # шаблон дизайна: один вопрос с видео, вид ставится целиком, кнопка показывает выбранный
+    [(name, m)] = [x for x in await press(2, "template") if x[0].startswith("Send")]
+    assert name == "SendAnimation" and "8. Плакат" in m.caption and len(m.caption) <= 1024, m
+    await press(2, "ans:template:1")
+    assert (s.options.template, s.options.sub_anim, s.options.cta_style) == ("Хайп", "pop", "follow") and not s.quiz
+    assert any("Хайп" in k.text for row in bot.main_menu(s.options).inline_keyboard for k in row)
+    await press(2, "save_template")
+    [mine] = db.user_templates(2)
+    s.options.sub_anim = "none"
+    await press(2, "template")
+    await press(2, "ans:template:8")  # свой шаблон — после восьми готовых
+    assert s.options.template == mine["title"] and s.options.sub_anim == "pop", s.options
+    assert "Приложение, шаблоны" in (await say(2, "/news"))[0][1].text
+    s.options.cta = s.options.hook = False
     s.options.max_len = 45
     await press(2, "cycle:max_len")
     assert s.options.max_len == 0
@@ -299,6 +313,10 @@ async def main():
     assert not [m for n, m in out if n == "SendMessage" and m.text == "Новые стили\nсубтитров!"]
     out = await say(3, successful_payment=SuccessfulPayment(currency="XTR", total_amount=90, invoice_payload="one",
                                                             telegram_payment_charge_id="c1", provider_payment_charge_id="p1"))
+    paid = db.get_user(3)["credits"]
+    await say(3, successful_payment=SuccessfulPayment(currency="XTR", total_amount=90, invoice_payload="one",
+                                                      telegram_payment_charge_id="c1", provider_payment_charge_id="p1"))
+    assert db.get_user(3)["credits"] == paid  # Telegram прислал ту же оплату ещё раз
     note = [m for n, m in out if n == "SendMessage" and m.chat_id == 900]
     assert note and "⭐ Оплата 90 ⭐" in note[0].text and "/user 3" in note[0].text, out
     # ролики клиентов: /last и кнопки в карточке присылают видео админу, не админу — ничего

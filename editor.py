@@ -51,6 +51,8 @@ AUDIO_EXT = {".mp3", ".m4a", ".wav", ".ogg", ".opus", ".aac", ".webm", ".mp4", "
 @dataclass
 class EditOptions:
     # по умолчанию всё выключено: пользователь сам отмечает, что нужно
+    template: str = ""  # название выбранного шаблона дизайна (templates.py)
+    locked: list = field(default_factory=list)  # что задал шаблон: «ИИ смонтирует всё сам» это не меняет
     auto: str = ""  # "run" = ИИ сам выберет весь монтаж, "done" = уже выбрал (дальше обычные настройки и правки)
     cut_silence: bool = False
     subtitles: bool = False
@@ -75,6 +77,8 @@ class EditOptions:
     sub_emotions: bool = True  # ИИ находит эмоциональные слова, они анимируются по эмоции (subs.EMOTIONS)
     replacements: list = field(default_factory=list)  # [(было, стало)] — исправления слов в субтитрах, заголовке и финале
     asked_fixes: list = field(default_factory=list)  # исправления из последней правки: не нашли слово — скажем об этом
+    sub_lines: list = field(default_factory=list)  # строки из редактора субтитров: [[[начало, конец, слово, выделение], ...], ...]
+    sub_lines_key: list = field(default_factory=list)  # для какой нарезки и раскладки они сделаны (subs_key)
     # музыка
     music_track: str = "random"  # имя файла из music/, "random", "ai" или "custom"
     music_volume: str = "mid"
@@ -475,7 +479,11 @@ def _cached_words(base: Path, workdir: Path, opt: EditOptions, on_step) -> list:
     # отдельный процесс: после него вся память модели возвращается серверу, а если её не хватит — упадёт он, а не бот
     engines = ["gigaam", "whisper"] if ASR_ENGINE == "gigaam" else ["whisper"]
     for engine in engines:
-        code = subprocess.run([sys.executable, __file__, str(base), opt.language, hot, str(cache), engine]).returncode
+        try:  # timeout, как у ffmpeg: зависшее распознавание остановило бы очередь для всех
+            code = subprocess.run([sys.executable, __file__, str(base), opt.language, hot, str(cache), engine],
+                                  timeout=1800).returncode
+        except subprocess.TimeoutExpired:
+            code = "завис"
         if code == 0:
             return json.loads(cache.read_text(encoding="utf-8"))
         if engine != engines[-1]:
@@ -588,6 +596,12 @@ def _terms_stamp() -> str:
 
 TERMS_CACHE = BASE_DIR / "cache" / "terms"  # найденные картинки к словам, общие для всех видео
 FILLERS = re.compile(r"^(э+|э-э+|эм+|м+|мм+|а-а+|ну|короче|типа|как бы|это самое|вот|ммм|енді|яғни)$", re.IGNORECASE)
+
+
+def subs_key(opt: EditOptions, start: float, end: float) -> list:
+    """К чему привязаны строки субтитров: [нарезка — от неё зависит время, раскладка — сколько слов в строке]."""
+    return [[opt.cut_silence, opt.remove_fillers, round(start, 1), round(end, 1), opt.sub_lang],
+            [opt.sub_words, opt.sub_size, opt.sub_style, opt.sub_anim]]
 
 
 def clean_text(text: str, replacements: list) -> str:
@@ -726,7 +740,7 @@ def auto_setup(src: Path, workdir: Path, opt: EditOptions, duration: float, audi
         chosen.update({k: getattr(default, k) for k in NEED_SPEECH})
     chosen["smart_cut"] = bool(chosen.get("max_len"))
     for k, v in chosen.items():
-        if getattr(opt, k) == getattr(default, k):
+        if k not in opt.locked and getattr(opt, k) == getattr(default, k):
             setattr(opt, k, v)
     opt.auto = "done"
     notes.append(f"🤖 {summary.strip()[:300]}" if isinstance(summary, str) and summary.strip()
@@ -978,7 +992,20 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
             if list(fix) not in [list(r) for r in opt.replacements]:
                 opt.replacements.append(tuple(fix))
                 notes.append(f"🤖 Исправил «{fix[0]}» → «{fix[1]}»")
-    if opt.subtitles:
+    key, edited = subs_key(opt, start, end), False
+    if opt.sub_lines and opt.sub_lines_key[:1] != key[:1]:
+        opt.sub_lines = []
+        notes.append("⚠️ Изменилась обрезка или перевод, поэтому субтитры собраны заново, без ручных правок")
+    if opt.subtitles and opt.sub_lines:  # клиент правил строки в редакторе: берём их, а не распознанное
+        edited = True
+        subs.apply_word_fixes(opt.sub_lines, opt.asked_fixes)
+        if opt.sub_lines_key == key:
+            lines = [[list(w) for w in ln] for ln in opt.sub_lines]
+        else:  # сменили размер или число слов: те же слова раскладываем по строкам заново
+            lines = subs.build_lines([w for ln in opt.sub_lines for w in ln], opt, 0, length)
+        keywords = {(li, wi): w[3] for li, ln in enumerate(lines) for wi, w in enumerate(ln) if w[3]}
+        notes.append(f"💬 Субтитры из редактора, строк: {len(lines)}")
+    elif opt.subtitles:
         if not audio:
             notes.append("Субтитры не добавлены: в видео нет звуковой дорожки.")
         elif words:
@@ -988,7 +1015,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
                 notes.append("Субтитры не добавлены: не удалось распознать речь. Попробуй выбрать язык.")
             else:
                 notes.append(f"💬 Субтитры, строк: {len(lines)}")
-    if lines and opt.sub_lang:
+    if lines and opt.sub_lang and not edited:
         if not use_ai:
             notes.append("🌐 Субтитры не переведены: перевод делает ИИ, он сейчас недоступен")
         else:
@@ -1001,7 +1028,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
                 subs.apply_word_fixes(lines, opt.replacements)  # клиент правит то, что видит, — слова перевода
             else:
                 notes.append("🌐 Субтитры не переведены: ИИ не ответил, оставил язык речи")
-    if lines and (opt.sub_keywords or opt.sub_emotions):
+    if lines and (opt.sub_keywords or opt.sub_emotions) and not edited:
         if not use_ai:
             if opt.sub_keywords:
                 notes.append("🤖 Ключевые слова выделяет ИИ, он не подключён")
@@ -1023,6 +1050,9 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
                 notes.append(f"✨ Ключевые слова: {len(keywords) - n_emo}")
             if n_emo:
                 notes.append(f"🎭 Эмоциональных слов с анимацией: {n_emo}")
+    (workdir / "lines.json").write_text(json.dumps({"key": key, "duration": length, "lines": [  # для редактора субтитров
+        [[*w[:3], keywords.get((li, wi), "")] for wi, w in enumerate(ln)] for li, ln in enumerate(lines)]}, ensure_ascii=False),
+        encoding="utf-8")
     hook_text = ""
     if opt.hook:
         hook_text = opt.hook_text

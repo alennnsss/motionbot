@@ -6,6 +6,7 @@ import os
 import re
 import resource
 import shutil
+import sys
 import time
 import uuid
 from urllib.parse import quote
@@ -18,22 +19,25 @@ from aiogram.client.telegram import TelegramAPIServer
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (BotCommand, BotCommandScopeChat, CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup,
-                           KeyboardButton, LabeledPrice, Message, PreCheckoutQuery, ReactionTypeEmoji,
-                           ReplyKeyboardMarkup)
+                           KeyboardButton, LabeledPrice, MenuButtonDefault, MenuButtonWebApp, Message, PreCheckoutQuery,
+                           ReactionTypeEmoji, ReplyKeyboardMarkup, WebAppInfo)
 
 import admin
 import ai
 import db
 import edits
 import editor
+import news
 import photos
 import plans
 import scratch
 import styles
 import subs
+import templates
 import titles
+import webapp
 import website
-from config import ADMIN_HOST, ADMIN_IDS, ADMIN_PASSWORD, ADMIN_PORT, BOT_TOKEN, DICTIONARY_FILE, PREVIEWS_DIR, LOCAL_API_URL, MAX_DOWNLOAD_MB, MAX_UPLOAD_MB, WORK_DIR, WORKERS
+from config import ADMIN_HOST, ADMIN_IDS, ADMIN_PASSWORD, ADMIN_PORT, BOT_TOKEN, DICTIONARY_FILE, PREVIEWS_DIR, LOCAL_API_URL, MAX_DOWNLOAD_MB, MAX_UPLOAD_MB, WEBAPP_PORT, WEBAPP_URL, WORK_DIR, WORKERS
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("motionbot")
@@ -84,6 +88,9 @@ class Session:
     sources: list = field(default_factory=list)  # все видео ролика по порядку: file_id или ссылка; из них соберём исходник заново
     files: dict = field(default_factory=dict)  # присланное к ролику: путь → file_id или ссылка
     pending: list = field(default_factory=list)  # правки, присланные во время монтажа
+    lines: dict = field(default_factory=dict)  # субтитры готового ролика для редактора: {"key", "duration", "lines"}
+    step: str = ""  # что бот делает сейчас и чем кончился сбой — показывает приложение
+    error: str = ""
     rerun: bool = False  # настройки изменились во время монтажа: после него смонтировать ещё раз
 
     def stop_waiting(self):
@@ -94,7 +101,8 @@ class Session:
 
 sessions: dict[int, Session] = {}
 queue: asyncio.Queue[Session] = asyncio.Queue()
-SAVED = ("chat_id", "file_id", "duration", "script", "brief", "sources", "files", "has_result")
+SAVED = ("chat_id", "file_id", "duration", "script", "brief", "sources", "files", "has_result", "lines", "video_id")
+UPLOAD = "upload"  # вместо file_id: видео загружено через приложение, заново его взять негде
 
 
 def save_session(s: Session):
@@ -118,7 +126,7 @@ def current(user_id: int) -> Session | None:
                 setattr(options, k, v)
         options.replacements = [tuple(r) for r in options.replacements]
         s = Session(user_id=user_id, options=options, workdir=Path(data["workdir"]), extra=data["sources"][1:],
-                    **{k: data[k] for k in SAVED})
+                    **{k: data[k] for k in SAVED if k in data})  # роликам до обновления новых полей не хватает
         s.workdir.mkdir(parents=True, exist_ok=True)
     except Exception as e:
         log.warning("Ролик user=%s не восстановился: %s", user_id, e)
@@ -127,10 +135,16 @@ def current(user_id: int) -> Session | None:
     return s
 
 
+class SourceLost(RuntimeError):
+    """Исходника больше нет, повтор не поможет."""
+
+
 async def fetch(source: str, dst: Path):
     """Файл по file_id или ссылке. Сначала во временный: оборванная загрузка не должна сойти за готовую при повторе."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     part = dst.with_suffix(".part")
+    if source == UPLOAD:
+        raise SourceLost("Видео загружали через приложение, и оно уже удалено с сервера. Загрузи его ещё раз.")
     if not source.startswith("http"):
         await bot.download(source, destination=part)
         part.rename(dst)
@@ -337,6 +351,7 @@ def main_menu(o: editor.EditOptions, again: bool = False) -> InlineKeyboardMarku
         fast.append([b(text="🔁 Как в прошлом ролике", callback_data="again")])
     return InlineKeyboardMarkup(inline_keyboard=[
         *fast,
+        [b(text=f"🎨 Шаблон дизайна: {o.template or 'не выбран'}", callback_data="template")],
         [b(text=f"{onoff(o.subtitles)} 💬 Субтитры", callback_data="opt:subtitles"), group_button(o, "sound")],
         [group_button(o, "pics"), group_button(o, "slides")],
         [group_button(o, "clean")],
@@ -344,6 +359,32 @@ def main_menu(o: editor.EditOptions, again: bool = False) -> InlineKeyboardMarku
          b(text=f"⏱ Длина: {length}", callback_data="cycle:max_len")],
         [b(text="▶️ Начать монтаж", callback_data="go"), b(text="✖️ Отмена", callback_data="cancel")],
     ])
+
+
+def template_question(user_id: int) -> tuple:
+    mine = [(f"⭐ {r['title']}", f"my:{r['id']}") for r in db.user_templates(user_id)]
+    return ("template", "🎨 Выбери шаблон: он задаёт субтитры, заголовок, финал и цвет картинки. Номера — как на видео.\n\n"
+            + "\n".join(f"{i}. {title}: {about.lower()}" for i, (title, about, _) in enumerate(templates.TEMPLATES.values(), 1)),
+            [(f"{i}. {title}", key) for i, (key, (title, _, _)) in enumerate(templates.TEMPLATES.items(), 1)] + mine,
+            PREVIEWS_DIR / "templates.mp4")
+
+
+def use_template(user_id: int, options: editor.EditOptions, key: str) -> bool:
+    """Ставит шаблон по ключу из templates.TEMPLATES или свой «my:номер». False — такого нет."""
+    if key in templates.TEMPLATES:
+        title, _, settings = templates.TEMPLATES[key]
+    else:
+        row = next((r for r in db.user_templates(user_id) if f"my:{r['id']}" == key), None)
+        if not row:
+            return False
+        title, settings = row["title"], json.loads(row["data"])
+    templates.apply(options, title, settings)
+    return True
+
+
+def app_button(text: str, tab: str = "") -> list[list[InlineKeyboardButton]]:
+    """Кнопка, которая открывает приложение на нужной вкладке. Приложение выключено — кнопки нет."""
+    return [[b(text=text, web_app=WebAppInfo(url=f"{WEBAPP_URL}/app/?tab={tab}"))]] if WEBAPP_URL else []
 
 
 CYCLES = {"aspect": editor.ASPECTS, "max_len": editor.LENGTHS}
@@ -420,7 +461,8 @@ def result_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [b(text="✏️ Внести правки", callback_data="edit_help"),
          b(text="⚙️ Настройки", callback_data="settings")],
-        [b(text="📝 Описание и хэштеги", callback_data="caption")],
+        *app_button("💬 Редактор субтитров", "subs"),
+        [b(text="📝 Описание и хэштеги", callback_data="caption"), b(text="⭐ В мои шаблоны", callback_data="save_template")],
     ])
 
 
@@ -542,7 +584,7 @@ async def cmd_start(message: Message, command: CommandObject):
         "Умею: субтитры, вырезать паузы и «э-э», музыку и вжухи, перебивки и фото, карточки с датами и названиями, "
         "начальный и финальный слайд в стиле твоего примера, описание с хэштегами.\n\n"
         f"Нет видео? Нажми «{BTN_SCRATCH}» и опиши идею: напишу сценарий, озвучу и нарисую анимацию.\n\n"
-        "Словарь имён для субтитров: /words\nВсё остальное — в меню внизу 👇",
+        "Словарь имён для субтитров: /words\nЧто нового: /news\nВсё остальное — в меню внизу 👇",
         reply_markup=MENU,
     )
 
@@ -586,10 +628,21 @@ async def on_my_video(call: CallbackQuery):
         await call.answer("Этого ролика уже нет в списке", show_alert=True)
         return
     await call.answer()
+    await send_ready(call.from_user.id, row["file_id"])
+
+
+async def send_ready(chat_id: int, file_id: str):
+    """Готовый ролик по file_id."""
     try:
-        await bot.send_video(call.from_user.id, row["file_id"], supports_streaming=True)
+        await bot.send_video(chat_id, file_id, supports_streaming=True)
     except TelegramBadRequest:  # ролик без звука Telegram хранит как анимацию
-        await bot.send_animation(call.from_user.id, row["file_id"])
+        await bot.send_animation(chat_id, file_id)
+
+
+@dp.message(Command("news"))
+async def cmd_news(message: Message):
+    await message.answer(news.text(), reply_markup=InlineKeyboardMarkup(
+        inline_keyboard=app_button("Все обновления и функции", "news")) if WEBAPP_URL else MENU)
 
 
 @dp.message(Command("ref"))
@@ -843,7 +896,9 @@ async def on_paid(message: Message):
     pay = message.successful_payment
     p = plans.PRODUCTS[pay.invoice_payload]
     user_id = message.from_user.id
-    db.save_payment(user_id, pay.invoice_payload, pay.total_amount, pay.telegram_payment_charge_id)
+    if not db.save_payment(user_id, pay.invoice_payload, pay.total_amount, pay.telegram_payment_charge_id):
+        log.warning("Повтор оплаты %s user=%s: второй раз не начисляю", pay.telegram_payment_charge_id, user_id)
+        return
     if "days" in p:
         db.add_pro_days(user_id, p["days"])
     if "credits" in p:
@@ -1055,15 +1110,19 @@ async def accept_video(message: Message, file_id: str, duration: float, workdir:
             shutil.rmtree(workdir, ignore_errors=True)
         await message.answer("Подожди, я ещё монтирую прошлое видео 🙂")
         return
+    await send_screen(open_session(message.from_user.id, message.chat.id, file_id, duration, workdir))
+
+
+def open_session(user_id: int, chat_id: int, source: str, duration: float, workdir: Path | None) -> Session:
+    """Новый ролик вместо прошлого: правки дальше относятся к нему."""
+    old = sessions.get(user_id)
     if old:
         shutil.rmtree(old.workdir, ignore_errors=True)
-    db.drop_session(message.from_user.id)  # новый ролик: правки дальше относятся к нему
+    db.drop_session(user_id)
     drop_old_sessions()
-
-    s = Session(user_id=message.from_user.id, chat_id=message.chat.id, file_id=file_id,
-                duration=duration, workdir=workdir or new_workdir(), sources=[file_id])
-    sessions[s.user_id] = s
-    await send_screen(s)
+    s = sessions[user_id] = Session(user_id=user_id, chat_id=chat_id, file_id=source, duration=duration,
+                                    workdir=workdir or new_workdir(), sources=[source])
+    return s
 
 
 def get_session(call: CallbackQuery) -> Session | None:
@@ -1109,6 +1168,11 @@ async def on_answer(call: CallbackQuery):
         await call.answer("Это кнопка от старого вопроса, ответь на последний 🙂")
         return
     s.quiz.pop(0)
+    if field_name == "template":
+        done = choice != "skip" and use_template(s.user_id, s.options, answers[int(choice)][1])
+        await show(call, s)
+        await call.answer(f"Шаблон: {s.options.template}" if done else None)
+        return
     if field_name == "sub_preset":
         key = answers[int(choice)][1] if choice != "skip" else "manual"
         if key != "manual":
@@ -1139,6 +1203,35 @@ async def on_answer(call: CallbackQuery):
         s.awaiting_photos = s.options.photo_source
     await show(call, s)
     await call.answer()
+
+
+@dp.callback_query(F.data == "template")
+async def on_template(call: CallbackQuery):
+    s = get_session(call)
+    if not s:
+        await call.answer("Сначала отправь видео", show_alert=True)
+        return
+    s.stop_waiting()
+    s.quiz = [template_question(s.user_id)]
+    await show(call, s)
+    await call.answer()
+
+
+@dp.callback_query(F.data == "save_template")
+async def on_save_template(call: CallbackQuery):
+    """Вид готового ролика — в свои шаблоны."""
+    s = get_session(call)
+    if not s:
+        await call.answer("Видео уже удалено, отправь его заново", show_alert=True)
+        return
+    title = f"Мой шаблон {len(db.user_templates(s.user_id)) + 1}"
+    ok = save_template(s, title)
+    await call.answer(f"⭐ «{title}» сохранён: он будет в кнопке «Шаблон дизайна»" if ok else
+                      f"Можно хранить до {db.MAX_TEMPLATES} шаблонов. Лишние удали в приложении.", show_alert=True)
+
+
+def save_template(s: Session, title: str) -> bool:
+    return db.add_template(s.user_id, title, json.dumps({k: getattr(s.options, k) for k in templates.FIELDS}, ensure_ascii=False))
 
 
 @dp.callback_query(F.data.in_({"photos_done", "photos_cancel"}))
@@ -1337,6 +1430,12 @@ async def on_cancel(call: CallbackQuery):
         await call.message.answer("Отменено. Можешь отправить другое видео.")
 
 
+def nothing_chosen(o: editor.EditOptions) -> bool:
+    return not (o.auto == "run" or o.ai_plan or o.facts or (o.sfx and o.sfx_track == "ai") or o.cut_silence or o.subtitles
+                or o.music or o.fades or o.color or o.aspect != "orig" or o.max_len or o.photos or o.remove_fillers or o.hook
+                or o.audio_clean or o.cta or o.term_images)
+
+
 @dp.callback_query(F.data.in_({"go", "auto", "again"}))
 async def on_go(call: CallbackQuery):
     s = get_session(call)
@@ -1352,8 +1451,7 @@ async def on_go(call: CallbackQuery):
     o = s.options
     if o.auto != "done":  # «Начать монтаж» после неудачного автомонтажа — уже ручной режим
         o.auto = "run" if call.data == "auto" else ""
-    if not (o.auto == "run" or o.ai_plan or o.facts or (o.sfx and o.sfx_track == "ai") or o.cut_silence
-            or o.subtitles or o.music or o.fades or o.color or o.aspect != "orig" or o.max_len or o.photos or o.remove_fillers or o.hook or o.audio_clean or o.cta or o.term_images):
+    if nothing_chosen(o):
         await call.answer("Ничего не выбрано. Отметь хотя бы одну опцию.", show_alert=True)
         return
     try:
@@ -1376,7 +1474,7 @@ async def on_retry(call: CallbackQuery):
 
 # это относится к одному ролику, в следующий не переносим
 ONE_VIDEO = {"auto", "trim_start", "trim_end", "hook_text", "intro_ref", "cta_ref", "logo_file", "photo_files", "custom_music",
-             "replacements", "asked_fixes", "hotwords"}
+             "replacements", "asked_fixes", "hotwords", "sub_lines", "sub_lines_key"}
 
 
 def repeat_style(s: Session):
@@ -1412,7 +1510,7 @@ async def start_job(s: Session):
             s.options.replacements.append(fix)
     s.video_id = db.add_video(s.user_id, s.duration, json.dumps(asdict(s.options), ensure_ascii=False), s.has_result,
                               s.chat_id, s.charge if not s.has_result else "")
-    s.busy = True
+    s.busy, s.step, s.error = True, "Видео в очереди", ""
     save_session(s)
     await queue.put(s)
     await bot.send_message(s.chat_id, f"⏳ Видео в очереди (место: {queue.qsize()}). Пришлю, когда будет готово.",
@@ -1905,6 +2003,7 @@ async def handle_job(s: Session):
     status = None
 
     async def set_status(text: str):
+        s.step = text
         try:
             await status.edit_text(text)
         except Exception:
@@ -1928,6 +2027,8 @@ async def handle_job(s: Session):
         if result.stat().st_size > MAX_UPLOAD_MB * 1024 * 1024:
             await set_status("🗜 Сжимаю под лимит Telegram...")
             result = await asyncio.to_thread(editor.shrink, result, MAX_UPLOAD_MB)
+        if WEBAPP_URL:  # из Telegram бот скачает назад только ролик до 20 МБ, поэтому для просмотра держим копию
+            await asyncio.to_thread(webapp.keep_video, s.video_id, result)
 
         await set_status("📤 Отправляю...")
         caption = "\n".join(["Готово ✅", *notes, "", "Хочешь что-то поменять? Просто напиши, например: «субтитры больше»"])
@@ -1939,12 +2040,16 @@ async def handle_job(s: Session):
         db.finish_video(s.video_id, str(e)[:2000])
         if not s.has_result:
             db.refund(s.user_id, s.charge)
+        s.error = str(e)[:300]
         for f in [*s.workdir.glob("*.mp4"), s.workdir / "cut.json"]:  # недописанные файлы при повторе не берём
-            if f.name != "input.mp4":
+            if f.name != "input.mp4" and not f.name.startswith("clip"):  # clip — исходники для склейки, они скачаны целиком
                 f.unlink(missing_ok=True)
         try:
-            await bot.send_message(s.chat_id, "😔 Не получилось обработать видео. Попытка не списана. Нажми кнопку, "
-                                              f"видео присылать заново не нужно.\n\nПричина: {str(e)[:300]}", reply_markup=RETRY)
+            if isinstance(e, SourceLost):
+                await bot.send_message(s.chat_id, f"😔 {e} Попытка не списана.")
+            else:
+                await bot.send_message(s.chat_id, "😔 Не получилось обработать видео. Попытка не списана. Нажми кнопку, "
+                                                  f"видео присылать заново не нужно.\n\nПричина: {str(e)[:300]}", reply_markup=RETRY)
         except Exception as e2:  # человек заблокировал бота
             log.warning("Не сообщил user=%s об ошибке: %s", s.user_id, e2)
         return
@@ -1954,8 +2059,13 @@ async def handle_job(s: Session):
     # ролик уже у человека: сбой ниже не должен превращать его в «ошибку» и возвращать попытку
     s.has_result = True
     media = msg.video or msg.animation or msg.document  # ролик без звука Telegram возвращает как анимацию
+    thumb = getattr(media, "thumbnail", None)
+    try:
+        s.lines = json.loads((s.workdir / "lines.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        s.lines = {}
     db.finish_video(s.video_id, file_id=media.file_id if media else None,
-                    options=json.dumps(asdict(s.options), ensure_ascii=False))
+                    options=json.dumps(asdict(s.options), ensure_ascii=False), thumb_id=thumb.file_id if thumb else None)
     save_session(s)
     try:
         await status.delete()
@@ -1975,6 +2085,8 @@ async def notify_interrupted():
     for v in db.take_interrupted():
         db.refund(v["user_id"], v["charge"] or "")
         saved = db.load_session(v["user_id"])
+        if saved and UPLOAD in json.loads(saved).get("sources", []):  # загружено через приложение: файл стёрт при запуске
+            saved = None
         what = "Нажми кнопку, и я начну заново, видео присылать не нужно." if saved else "Пришли видео ещё раз, пожалуйста."
         try:
             await bot.send_message(v["chat_id"] or v["user_id"], "😔 Монтаж прервался: бот перезапускался. Попытка не списана. " + what,
@@ -2005,7 +2117,7 @@ async def main():
     WORK_DIR.mkdir(exist_ok=True)
     await notify_interrupted()
     await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in (
-        ("start", "Что умеет бот"), ("create", "Видео с нуля"), ("me", "Баланс"), ("plans", "Тарифы"), ("videos", "Мои ролики"),
+        ("start", "Что умеет бот"), ("create", "Видео с нуля"), ("me", "Баланс"), ("plans", "Тарифы"), ("videos", "Мои ролики"), ("news", "Что нового"),
         ("ref", "Реферальная программа"), ("words", "Словарь имён для субтитров"), ("support", "Поддержка"))])
     admin_commands = [BotCommand(command=c, description=d) for c, d in (
         ("stats", "Статистика"), ("last", "Последние ролики пользователей"),
@@ -2019,9 +2131,23 @@ async def main():
             log.warning("Не показал админу %s его команды: %s", admin_id, e)
     for _ in range(WORKERS):
         asyncio.create_task(worker())
-    if ADMIN_PASSWORD:
-        await admin.start(bot, ADMIN_HOST, ADMIN_PORT)
-        log.info("Админ-панель: http://%s:%s", "localhost" if ADMIN_HOST == "127.0.0.1" else ADMIN_HOST, ADMIN_PORT)
+    one_port = bool(WEBAPP_URL and ADMIN_PASSWORD and ADMIN_HOST == "0.0.0.0" and ADMIN_PORT == WEBAPP_PORT)
+    if WEBAPP_URL:
+        await webapp.start(sys.modules[__name__], WEBAPP_PORT, admin.create_app(bot) if one_port else None)
+        log.info("Приложение: %s, порт %s", WEBAPP_URL, WEBAPP_PORT)
+    try:  # кнопка слева от поля ввода; без приложения возвращаем обычное меню команд
+        await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(
+            text="Приложение", web_app=WebAppInfo(url=f"{WEBAPP_URL}/app/")) if WEBAPP_URL else MenuButtonDefault())
+    except Exception as e:
+        log.warning("Кнопка приложения не поставилась: %s", e)
+    if one_port:
+        log.info("Админ-панель на том же порту, что приложение: %s/", WEBAPP_URL)
+    elif ADMIN_PASSWORD:
+        try:
+            await admin.start(bot, ADMIN_HOST, ADMIN_PORT)
+            log.info("Админ-панель: http://%s:%s", "localhost" if ADMIN_HOST == "127.0.0.1" else ADMIN_HOST, ADMIN_PORT)
+        except OSError as e:  # порт занят (хостинг отдал его приложению): бот работает и без панели
+            log.error("Админ-панель не запустилась, поменяй ADMIN_PORT: %s", e)
     else:
         log.info("Админ-панель выключена: задай ADMIN_PASSWORD в .env")
     bad_key = await asyncio.to_thread(ai.key_error)

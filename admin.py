@@ -13,6 +13,7 @@ from html import escape
 from aiohttp import web
 
 import db
+import webapp
 from config import ADMIN_PASSWORD
 
 SESSIONS: set[str] = set()
@@ -68,7 +69,7 @@ def plan_tag(r) -> str:
 
 @web.middleware
 async def auth(request: web.Request, handler):
-    if request.path in ("/login",) or request.cookies.get("mb_session") in SESSIONS:
+    if request.path == "/login" or request.path.startswith(webapp.PATHS) or request.cookies.get("mb_session") in SESSIONS:
         return await handler(request)
     raise web.HTTPFound("/login")
 
@@ -77,7 +78,7 @@ async def login(request: web.Request):
     error = ""
     if request.method == "POST":
         form = await request.post()
-        if secrets.compare_digest(str(form.get("password", "")), ADMIN_PASSWORD):
+        if secrets.compare_digest(str(form.get("password", "")).encode(), ADMIN_PASSWORD.encode()):
             token = secrets.token_hex(16)
             SESSIONS.add(token)
             resp = web.HTTPFound("/")
