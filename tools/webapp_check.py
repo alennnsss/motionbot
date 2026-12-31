@@ -136,6 +136,10 @@ async def main():
     assert item["template"] == "Хайп" and item["thumb"]
     r = await client.get(item["video"], headers={"Range": "bytes=0-99"})
     assert r.status == 206 and len(await r.read()) == 100
+    r = await client.head(item["video"] + "&dl=1")  # кнопка «Сохранить»: Telegram требует оба заголовка
+    assert r.status == 200 and r.headers["Content-Disposition"] == f'attachment; filename="motionbot-{item["id"]}.mp4"'
+    assert r.headers["Access-Control-Allow-Origin"] == "https://web.telegram.org"
+    assert "Content-Disposition" not in (await client.head(item["video"])).headers
     assert (await client.get(item["video"].replace("sig=", "sig=0"))).status == 403
     assert (await client.get(item["thumb"].replace("thumb", "video"))).status == 403
     assert await call(2, "GET", "/api/videos") == []

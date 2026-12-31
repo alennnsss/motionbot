@@ -313,10 +313,11 @@ def _weights(font: str) -> tuple[str, str]:
 
 
 def write_ass(path, lines: list[list], opt, W: int, H: int, keywords: dict | None = None,
-              facts: list = (), skip_until: float = 0) -> list[int]:
+              facts: list = (), skip_until: float = 0, blocked: list = ()) -> list[int]:
     """keywords: {(номер строки, номер слова): True или эмоция из EMOTIONS} — слова, которые красим акцентным
     цветом или анимируем по эмоции.
-    facts: [(начало, конец, текст, пояснение, кадры счётчика)]. skip_until — до этого времени место занял заголовок. Возвращает нижнюю границу каждого факта в пикселях."""
+    facts: [(начало, конец, текст, пояснение, кадры счётчика)]. skip_until — до этого времени место занял заголовок.
+    blocked: [(начало, конец, y)] — сверху до y картинка: субтитры сверху и в центре на это время уходят ниже. Возвращает нижнюю границу каждого факта в пикселях."""
     k = H / 288
     size = SUB_SIZES.get(opt.sub_size, 14) * k
     try:
@@ -352,7 +353,12 @@ Style: Plate,{font},{size:.0f},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,{bold
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
-    events = []
+    events, bottoms = [], []
+    for a, b, text, note, frames in facts:
+        shown, bottom = fact_events(a, b, text, note, frames, font, accent, W, H)
+        events += shown
+        bottoms.append(bottom)
+    blocked = [*blocked, *((f[0], f[1], y) for f, y in zip(facts, bottoms))]
     keywords = keywords or {}
     avail = W * 0.88
     for li, line in enumerate(lines):
@@ -380,6 +386,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             rows[-1].append(j)
         height = sum(max(sizes[i] for i in row) * ROW_HEIGHT for row in rows)
         top = {"top": margin_v, "center": (H - height) / 2}.get(opt.sub_pos, H - margin_v - height)
+        under = max((y for a, b, y in blocked if a < line_end and b > line_start), default=0) + 6 * k
+        if under > 6 * k and top < under:  # сразу под картинкой — лицо, поэтому верхние субтитры уходят вниз кадра
+            top = under if opt.sub_pos == "center" and under + height < H * 0.8 else H - int(45 * k) - height
 
         left = W * 0.08 if anim == "editorial" else None
         for j, (w, (x, y)) in enumerate(zip(line, _place(shown, rows, fonts, sizes, spacing, W, top, left))):
@@ -434,12 +443,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             elif anim == "blur":  # контур появляется в конце: при нём libass размывает только обводку, а не буквы
                 tags += f"\\bord0\\blur{0.9 * k * 2:.0f}\\fad(120,0)\\t(0,260,\\blur0)\\t(200,300,\\bord{border:.1f})"
             events.append((begins, line_end, "Default", "{" + place + tags + "}" + word, 0))
-
-    bottoms = []
-    for a, b, text, note, frames in facts:
-        shown, bottom = fact_events(a, b, text, note, frames, font, accent, W, H)
-        events += shown
-        bottoms.append(bottom)
 
     with open(path, "w", encoding="utf-8") as f:
         f.write(head)

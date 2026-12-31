@@ -10,6 +10,7 @@ import random
 import re
 import subprocess
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -24,18 +25,19 @@ import styles
 import subs
 import terms
 import titles
-from config import (ASR_ENGINE, BASE_DIR, FFMPEG, CPU_THREADS, FFPROBE, FONTS_DIR, GIGAAM_MODEL, GIGAAM_REVISION, MUSIC_DIR,
+from config import (ASR_ENGINE, BASE_DIR, FFMPEG, CPU_THREADS, FFPROBE, FONTS_DIR, GIGAAM_MODEL, GIGAAM_REVISION, MAX_UPLOAD_MB, MUSIC_DIR,
                     SFX_DIR, WHISPER_MODEL)
 
 log = logging.getLogger("motionbot.editor")
 
-# Размеры кадра для каждого формата
+# Размеры кадра для каждого формата; в хорошем качестве — в SHARP раз больше (1080p)
+SHARP = 1.5
 SIZES = {"9:16": (720, 1280), "1:1": (720, 720), "4:5": (720, 900)}
 ASPECTS = ["9:16", "1:1", "4:5", "orig"]
 LENGTHS = [0, 60, 30, 15]  # 0 = не обрезать
 
 COLOR_PRESETS = {
-    "bright": "eq=contrast=1.08:saturation=1.3:brightness=0.02,unsharp=5:5:0.5",
+    "bright": "eq=contrast=1.06:saturation=1.16:brightness=0.02,unsharp=5:5:0.3",
     "warm": "colorbalance=rs=0.08:gs=0.02:bs=-0.08,eq=saturation=1.15",
     "cold": "colorbalance=rs=-0.06:bs=0.08,eq=saturation=1.05",
     "cinema": "eq=contrast=1.15:saturation=0.9,colorbalance=rs=0.05:bs=-0.04:rh=-0.03:bh=0.05",
@@ -142,6 +144,34 @@ def shrink(path: Path, max_mb: float) -> Path:
     out = path.with_name("result_small.mp4")
     run([FFMPEG, "-y", "-i", str(path), "-c:v", "libx264", "-preset", "veryfast", "-b:v", f"{kbit}k", "-maxrate", f"{kbit}k",
          "-bufsize", f"{kbit * 2}k", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)])
+    return out
+
+
+def bitrate(seconds: float) -> int:
+    """Потолок кбит/с для видео: ролик должен пройти лимит Telegram без второго сжатия. Пока качество позволяет, держим его
+    до 19 МБ: тяжелее 20 МБ бот не скачает назад, и ролик в архиве приложения не откроется."""
+    small, full = (int(mb * 8192 / seconds) - 200 for mb in (19, MAX_UPLOAD_MB * 0.93))
+    return max(min(small if small >= 3500 else full, 6000), 500)
+
+
+def to_sdr(src: Path, workdir: Path, on_step) -> Path:
+    """Видео с iPhone часто HDR: без пересчёта цвета в обычном ролике оно бледное и серое."""
+    probe = run([FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_transfer", "-of", "csv=p=0", str(src)])
+    if not re.search("arib-std-b67|smpte2084", probe.stdout):
+        return src
+    out = workdir / "sdr.mp4"
+    if out.exists():
+        return out
+    on_step("🎨 Перевожу HDR в обычные цвета...")
+    part = workdir / "sdr.part.mp4"
+    try:
+        run([FFMPEG, "-y", "-i", str(src), "-vf", "scale='if(gt(iw,ih),-2,min(1080,iw))':'if(gt(iw,ih),min(1080,ih),-2)',"
+             "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=mobius:param=0.8:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p",
+             "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-c:a", "aac", "-b:a", "192k", str(part)])
+    except RuntimeError as e:  # нет фильтра zscale или странный файл: бледный ролик лучше, чем никакого
+        log.warning("HDR не пересчитан: %s", str(e)[-300:])
+        return src
+    part.rename(out)
     return out
 
 
@@ -357,8 +387,8 @@ def download_video_link(url: str, dst: Path, max_mb: int):
 
 # ---------- Главная функция ----------
 
-def frame_sizes(path: Path, aspect: str) -> tuple[int, int, tuple[int, int]]:
-    """Размер итогового кадра (W, H) и размер, в который вписывается само видео."""
+def frame_sizes(path: Path, aspect: str, up: float = 1) -> tuple[int, int, tuple[int, int]]:
+    """Размер итогового кадра (W, H) и размер, в который вписывается само видео. up — во сколько раз кадр больше обычного."""
     out = run([FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:stream_side_data=rotation",
                "-of", "json", str(path)])
     st = json.loads(out.stdout)["streams"][0]
@@ -366,9 +396,9 @@ def frame_sizes(path: Path, aspect: str) -> tuple[int, int, tuple[int, int]]:
     if any(abs(int(d.get("rotation", 0))) == 90 for d in st.get("side_data_list", [])):
         w, h = h, w  # видео с телефона, снятое вертикально
     if aspect in SIZES:
-        W, H = SIZES[aspect]
+        W, H = (int(x * up) for x in SIZES[aspect])
     else:
-        scale = min(1.0, 1280 / max(h, 1))
+        scale = min(1.0, 1280 * up / max(h, 1))
         W, H = int(w * scale) // 2 * 2, int(h * scale) // 2 * 2
     k = min(W / w, H / h)
     fit = (max(int(w * k) // 2 * 2, 2), max(int(h * k) // 2 * 2, 2))
@@ -429,13 +459,13 @@ def _cached_cut(src: Path, workdir: Path, duration: float, notes: list) -> Path:
     return cut if cut.exists() else src
 
 
-def reframe(base: Path, workdir: Path, aspect: str, notes: list, on_step) -> Path:
+def reframe(base: Path, workdir: Path, aspect: str, notes: list, on_step, up: float = 1) -> Path:
     """Широкое видео в узкий кадр: кадр заполнен целиком, а не полосой на размытом фоне, человек в центре.
     shortcut: одно положение на весь ролик; если человек ходит по кадру — вести рамку за ним по кадрам."""
-    W, H, fit = frame_sizes(base, aspect)
+    W, H, fit = frame_sizes(base, aspect, up)
     if fit[1] >= H * 0.9:  # видео и так почти заполняет кадр
         return base
-    dst = workdir / f"reframe_{base.stem}_{aspect.replace(':', 'x')}.mp4"
+    dst = workdir / f"reframe_{base.stem}_{aspect.replace(':', 'x')}_{H}.mp4"
     if dst.exists():
         notes.append("🎯 Кадр по человеку")
         return dst
@@ -448,7 +478,7 @@ def reframe(base: Path, workdir: Path, aspect: str, notes: list, on_step) -> Pat
     if x is None:
         notes.append("🎯 Кадр по человеку не сделал: не нашёл в кадре одного человека, оставил видео целиком")
         return base
-    run([FFMPEG, "-y", "-i", str(base), "-vf", f"scale=-2:{H},crop={W}:{H}:(iw-{W})*{x:.4f}:0,setsar=1",
+    run([FFMPEG, "-y", "-i", str(base), "-vf", f"scale=-2:{H}:flags=lanczos,crop={W}:{H}:(iw-{W})*{x:.4f}:0,setsar=1",
          "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-c:a", "copy", str(dst)])
     notes.append("🎯 Кадр по человеку")
     return dst
@@ -463,6 +493,9 @@ def crop_x(cols, share: float) -> float | None:
     if sums[best] < 0.6:
         return None
     return best / (n - k) if n > k else 0.5
+
+
+_speech = threading.Lock()  # модель речи занимает до 5 ГБ: два монтажа одновременно распознают по очереди
 
 
 def words_cache(base: Path, workdir: Path, opt: EditOptions, hot: str) -> Path:
@@ -480,8 +513,9 @@ def _cached_words(base: Path, workdir: Path, opt: EditOptions, on_step) -> list:
     engines = ["gigaam", "whisper"] if ASR_ENGINE == "gigaam" else ["whisper"]
     for engine in engines:
         try:  # timeout, как у ffmpeg: зависшее распознавание остановило бы очередь для всех
-            code = subprocess.run([sys.executable, __file__, str(base), opt.language, hot, str(cache), engine],
-                                  timeout=1800).returncode
+            with _speech:
+                code = subprocess.run([sys.executable, __file__, str(base), opt.language, hot, str(cache), engine],
+                                      timeout=1800).returncode
         except subprocess.TimeoutExpired:
             code = "завис"
         if code == 0:
@@ -830,15 +864,16 @@ def ai_plan(workdir: Path, opt: EditOptions, words, start: float, end: float, us
                      lambda: ai.edit_plan(sents, frames), {})
     by_id, length = {s["i"]: s for s in sents}, end - start
 
-    def find(query: str, said: str) -> list[Path]:
-        key = int(hashlib.md5(query.encode()).hexdigest()[:7], 16)  # одно и то же фото при правках, без повторной загрузки
+    def find(i: int, query: str) -> list[Path]:
+        said = by_id[i]["text"]
+        key = int(hashlib.md5(f"{i} {query}".encode()).hexdigest()[:7], 16)  # при правках фото то же, у разных фраз — разные
         cached = workdir / "plan" / f"web_{key}_0.jpg"
         return [cached] if cached.exists() else photo_search.search_photos(query, 1, workdir / "plan", key,
                                                                            pick=photo_pick(query, said))
 
     media = []
     broll = plan.get("broll", [])
-    for (i, layout, query), found in zip(broll, parallel(lambda b: find(b[2], by_id[b[0]]["text"]), broll)):
+    for (i, layout, query), found in zip(broll, parallel(lambda b: find(b[0], b[2]), broll)):
         s = by_id[i]
         if found:
             a = max(s["start"] - start, 0)
@@ -875,8 +910,8 @@ def frame_vf(opt: EditOptions, W: int, H: int, fit: tuple[int, int]) -> str:
     """Исходник → кадр ролика: размер, размытый фон по краям, цвет. Без него кадры для титров не совпали бы с видео."""
     if opt.aspect in SIZES:
         # видео по центру, сверху и снизу — размытая копия (вместо чёрных полос)
-        vf = (f"split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=20:5[bg];"
-              f"[b]scale={fit[0]}:{fit[1]}[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2")
+        vf = (f"split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur={W // 36}:5[bg];"
+              f"[b]scale={fit[0]}:{fit[1]}:flags=lanczos[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2")
     else:
         vf = f"scale={W}:{H}"
     return vf + ("," + COLOR_PRESETS.get(opt.color_preset, COLOR_PRESETS["bright"]) if opt.color else "")
@@ -944,6 +979,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     duration = get_duration(src)
     audio = has_audio(src)
     log.info("Монтаж: %s, длина=%.1f сек, звук=%s, опции=%s", src.name, duration, audio, asdict(opt))
+    src = to_sdr(src, workdir, on_step)
     if opt.auto == "run":
         auto_setup(src, workdir, opt, duration, audio, on_step, notes)
 
@@ -980,9 +1016,12 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
         notes.append(f"⏱ Длина: {length:.1f} сек")
 
     # --- размеры кадра ---
+    rate = bitrate(length + (titles.OUTRO_SEC if opt.cta else 0))
+    # 1080p, если в исходнике есть что показать, а длина ролика оставляет на это место: иначе вместо чёткости будут квадраты
+    up = SHARP if rate >= 2800 and min(frame_sizes(base, "orig", 9)[:2]) >= 700 else 1
     if opt.reframe and opt.aspect in SIZES:
-        base = reframe(base, workdir, opt.aspect, notes, on_step)
-    W, H, fit = frame_sizes(base, opt.aspect)
+        base = reframe(base, workdir, opt.aspect, notes, on_step, up)
+    W, H, fit = frame_sizes(base, opt.aspect, up)
 
     # --- субтитры, хук, ключевые слова (один файл .ass) ---
     lines, keywords = [], {}
@@ -1191,7 +1230,8 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     media += [m for m in plan_media if not any(a < m[3] and m[2] < b for a, b in busy)]  # перебивки ИИ — без наложений
 
     # карточки с датами — не под заголовком и не поверх другой картинки сверху (поверх фото на весь экран можно)
-    taken = [(a, b) for _, a, b, lay in overlays if lay != "full"] + [(m[2], m[3]) for m in media if m[1] != "full"]
+    # у картинок к словам и на весь экран сверху подпись
+    taken = [(a, b) for _, a, b, lay in overlays if lay != "full" or opt.term_images] + [(m[2], m[3]) for m in media if m[1] != "full"]
     facts = []
     for a, b, text, note in cards:
         a = max(a, hook_end)  # дата прозвучала под заголовком — покажем сразу после него
@@ -1206,8 +1246,12 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     if use_ass:
         if not has_subtitles_filter():
             raise RuntimeError("В ffmpeg нет фильтра subtitles (нужен libass). На macOS: brew install ffmpeg-full")
+        low = {"top": 0.46, "card": 0.41, **({"full": 0.12} if opt.term_images else {})}  # докуда сверху кадр занят картинкой
+        blocked = [(a, b, int(H * low[lay])) for a, b, lay in [*((a, b, lay) for _, a, b, lay in overlays),
+                                                              *((a, b, lay) for _, lay, a, b in media)] if lay in low]
         bottoms = subs.write_ass(workdir / "subs.ass", lines, opt, W, H, keywords, facts,
-                                 skip_until=0 if opt.sub_pos == "bottom" else hook_end)
+                                 skip_until=0 if opt.sub_pos == "bottom" and not (opt.sub_size == "XL" and hook_key in titles.LOW) else hook_end,
+                                 blocked=blocked)
         shades = [slides.fact_shade(workdir / f"fact_{i}.png", W, y) for i, y in enumerate(bottoms)]
 
     # человек поверх фото «за человеком» и карточек: фото не закрывают лицо
@@ -1215,12 +1259,13 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
             [(m[2], m[3]) for m in media if m[1] == "behind"] + ([(0.0, hook_end)] if hook_key == "behind" else [])
     mask_idx = None
     if matte:
-        key = hashlib.md5(json.dumps([str(base), fit, start, length, matte]).encode()).hexdigest()[:8]
+        small = tuple(int(x * min(1, 1280 / max(fit))) // 2 * 2 for x in fit)  # маску в 1080p не считаем: вдвое дольше, а край тот же
+        key = hashlib.md5(json.dumps([str(base), small, start, length, matte]).encode()).hexdigest()[:8]
         mask = workdir / f"mask_{key}.mkv"
         if not mask.exists():
             on_step("🧍 Вырезаю человека из кадра...")
             part = mask.with_suffix(".part.mkv")  # недописанная маска не должна сойти за готовую при повторе
-            bgswap.person_mask(base, part, fit, start, length, matte, on_step)
+            bgswap.person_mask(base, part, small, start, length, matte, on_step)
             part.rename(mask)
         inputs += ["-i", str(mask.resolve())]  # уже вырезан нужный кусок
         mask_idx, n_inputs = n_inputs, n_inputs + 1
@@ -1404,8 +1449,8 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
          "-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2", mix.name], cwd=workdir)
     out = workdir / "result.mp4"
     cmd = [FFMPEG, "-y", *inputs, "-i", mix.name, "-filter_complex", vf, "-map", "[v]", "-map", f"{inputs.count('-i')}:a",
-           "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
-           "-t", f"{total:.3f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-r", "30",
+           "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+           "-t", f"{total:.3f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-maxrate", f"{rate}k", "-bufsize", f"{rate * 2}k", "-r", "30",
            "-movflags", "+faststart", out.name]
     log.info("ffmpeg: %s", " ".join(cmd))
     run(cmd, cwd=workdir)  # cwd нужен, чтобы фильтр subtitles нашёл subs.ass (на Windows иначе проблемы с путями)

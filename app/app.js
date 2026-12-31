@@ -101,7 +101,7 @@ function makeScreen() {
   return `<h1>${s.has_result ? "Последний ролик" : "Видео загружено"}</h1>
     ${s.error ? `<div class="panel" style="margin-bottom:12px"><b class="bad">Монтаж не получился</b><p class="soft" style="margin:4px 0 0">${esc(s.error)} Попытка не списана, можно запустить ещё раз.</p></div>` : ""}
     ${s.video ? `<video class="player" src="${esc(s.video)}" controls playsinline preload="metadata"></video>` : `<p class="soft">Длина ${len(s.duration)}</p>`}
-    ${s.has_result ? `<div class="row" style="margin-top:10px"><button class="btn" data-act="subs" ${s.can_edit_subs ? "" : "disabled"}>${icon("text")}Редактор субтитров</button></div>
+    ${s.has_result ? `<div class="row" style="margin-top:10px"><button class="btn" data-act="save" data-url="${esc(s.video)}">${icon("save")}Сохранить</button><button class="btn" data-act="subs" ${s.can_edit_subs ? "" : "disabled"}>${icon("text")}Субтитры</button></div>
       ${s.can_edit_subs ? "" : `<p class="soft" style="margin-top:8px">Редактор откроется после следующего монтажа этого ролика.</p>`}` : ""}
     <h2>Шаблон дизайна</h2>${templateStrip(draft.template)}
     ${s.has_result ? `<div class="row"><input type="text" id="tpl-name" maxlength="30" value="Мой шаблон ${S.my_templates.length + 1}" aria-label="Название шаблона">
@@ -257,8 +257,8 @@ const videosScreen = () => `<h1>Мои ролики</h1>` + (!videos ? `<div cla
 const watchScreen = () => `<h1>${day(watching.created)}${watching.is_edit ? ", правка" : ""}</h1>
   <video class="player" style="max-height:62vh" src="${esc(watching.video)}" controls playsinline autoplay></video>
   <p class="soft bad" id="no-play" hidden style="margin-top:10px">Этот ролик слишком тяжёлый для просмотра здесь. Отправь его в чат и смотри там.</p>
-  <div class="row" style="margin-top:12px"><button class="btn main" data-act="send" data-id="${watching.id}">${icon("send")}Отправить в чат</button></div>
-  <p class="soft" style="margin-top:10px">Из чата ролик можно сохранить на телефон или переслать.</p>`;
+  <div class="row" style="margin-top:12px"><button class="btn main" data-act="save" data-url="${esc(watching.video)}">${icon("save")}Сохранить</button><button class="btn" data-act="send" data-id="${watching.id}">${icon("send")}В чат</button></div>
+  <p class="soft" style="margin-top:10px">Из чата ролик тоже можно сохранить на телефон или переслать.</p>`;
 
 const newsScreen = () => `<h1>Что нового</h1>${C.news.map(n => `<article class="news"><h3>${esc(n.title)}</h3><span class="soft">${day(n.date)}</span>
   <ul>${n.items.map(i => `<li>${esc(i)}</li>`).join("")}</ul></article>`).join("")}
@@ -412,6 +412,13 @@ const actions = {
     leaveSubs();
   },
   watch: d => { watching = videos.find(v => v.id === +d.id); go("watch"); },
+  save: async d => {
+    const url = new URL(d.url, location.href).href + "&dl=1", file_name = `motionbot-${url.match(/video\/(\d+)/)[1]}.mp4`;
+    const found = await fetch(url, { method: "HEAD" }).catch(() => null);
+    if (!found?.ok) return toast(found ? "Этот ролик уже не хранится на сервере. Сохрани его из чата с ботом." : "Нет связи с сервером. Проверь интернет и попробуй ещё раз.");
+    if (tg?.isVersionAtLeast?.("8.0")) tg.downloadFile({ url, file_name }, ok => ok && toast("Ролик скачивается"));
+    else tg?.openLink ? tg.openLink(url) : open(url);   // старый Telegram: сохранит браузер телефона
+  },
   send: async d => { await api(`videos/${d.id}/send`, {}); toast("Ролик отправлен в чат с ботом"); },
   buy: async d => {
     const { link } = await api("invoice/" + d.key, {});
@@ -435,7 +442,7 @@ document.addEventListener("click", async e => {
   if (!el || el.disabled) return;
   tap();
   if (el.dataset.tab) return go(el.dataset.tab);
-  const busy = ["go", "save-subs", "reset-subs", "send", "buy"].includes(el.dataset.act);
+  const busy = ["go", "save", "save-subs", "reset-subs", "send", "buy"].includes(el.dataset.act);
   if (busy) el.disabled = true;   // двойное нажатие
   try { await actions[el.dataset.act](el.dataset); } catch (err) { toast(err.message); } finally { if (busy && el.isConnected) el.disabled = false; }
 });

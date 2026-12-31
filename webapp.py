@@ -27,7 +27,7 @@ import plans
 import styles
 import subs
 import templates
-from config import ADMIN_IDS, BASE_DIR, BOT_TOKEN, FONTS_DIR, MUSIC_DIR, PREVIEWS_DIR, WORK_DIR
+from config import ADMIN_IDS, BASE_DIR, BOT_TOKEN, FONTS_DIR, MUSIC_DIR, PREVIEWS_DIR, WORK_DIR, WORKERS
 
 log = logging.getLogger("motionbot.app")
 core = None  # модуль bot.py: он запущен как __main__, поэтому передаёт себя сам, а не импортируется
@@ -37,6 +37,7 @@ MEDIA_DIR = WORK_DIR / "media"  # копии готовых роликов дл�
 MEDIA_KEEP = 40  # сколько роликов держать: около 15 МБ каждый
 CHUNK_MB = 8  # видео приходит частями: обрыв связи не начинает загрузку заново
 LOGIN_HOURS = 24
+_touched: dict[int, float] = {}  # пользователь → когда последний раз записали, что он заходил
 # что можно менять из приложения; значения проверяет ai._valid, как и ответы ИИ
 OPTIONS = {"cut_silence", "remove_fillers", "audio_clean", "subtitles", "music", "music_track", "music_volume", "sfx", "ai_plan",
            "facts", "term_images", "hook", "hook_text", "cta", "cta_text", "color", "aspect", "max_len", "language", "sub_lang",
@@ -63,7 +64,9 @@ async def auth(request: web.Request, handler):
         except (ValueError, KeyError, TypeError):
             return fail(401, "Вход устарел. Закрой приложение и открой его из бота ещё раз.")
         user = data.user
-        db.touch_user(user.id, user.username, user.first_name)
+        if time.time() - _touched.get(user.id, 0) > 60:  # страница спрашивает состояние раз в 3 секунды: писать на диск каждый раз незачем
+            _touched[user.id] = time.time()
+            db.touch_user(user.id, user.username, user.first_name)
         if db.is_blocked(user.id):
             return fail(403, "Доступ закрыт. Напиши в поддержку: /support")
         request["uid"] = user.id
@@ -103,8 +106,10 @@ def session_state(uid: int) -> dict | None:
     if not s:
         return None
     ok, cost = cost_text(s)
+    place = next((i for i, x in enumerate(core.queue._queue) if x is s), None)
+    step = s.step if place is None else f"Видео в очереди, перед тобой: {place + WORKERS}"  # ждут те, кому не хватило сборщика
     return {
-        "busy": s.busy, "step": s.step, "error": s.error, "has_result": s.has_result, "duration": s.duration, "script": bool(s.script),
+        "busy": s.busy, "step": step, "error": s.error, "has_result": s.has_result, "duration": s.duration, "script": bool(s.script),
         "template": s.options.template, "options": {k: getattr(s.options, k) for k in sorted(OPTIONS)},
         "can_start": ok, "cost": cost, "video": media_link("video", s.video_id) if s.has_result and not s.busy else "",
         "can_edit_subs": bool(s.has_result and s.lines and not s.busy),
@@ -353,7 +358,11 @@ async def media(request: web.Request):
             log.info("Ролик %s не скачался для просмотра: %s", video_id, e)
             part.unlink(missing_ok=True)
             raise web.HTTPNotFound()
-    return web.FileResponse(path, headers={"Cache-Control": "private, max-age=3600"})
+    headers = {"Cache-Control": "private, max-age=3600"}
+    if "dl" in request.query:  # этих заголовков требует Telegram, чтобы сохранить файл на телефон (downloadFile)
+        headers |= {"Content-Disposition": f'attachment; filename="motionbot-{video_id}{ext}"',
+                    "Access-Control-Allow-Origin": "https://web.telegram.org"}
+    return web.FileResponse(path, headers=headers)
 
 
 # ---------- оплата ----------

@@ -38,6 +38,7 @@ OUTROS = {
     "marquee": ("Бегущие строки", 0), "circle": ("Круг", 0), "curtain": ("Шторки", 0),
     "letters": ("Видео в буквах", 0), "marker": ("Маркер", 0), "card": ("Визитка", 0),
 }
+LOW = {"photo_print", "big_type", "paper"}  # длинный текст спускается до верхней строки субтитров размера XL
 FULL_SCREEN = {"photo_full", "photo_reel", "iris", "curtain", "letters"}  # заголовки, которые закрывают весь кадр и субтитры
 
 

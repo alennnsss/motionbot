@@ -11,8 +11,10 @@
 import io
 import json
 import logging
+import random
 import re
 import subprocess
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -105,6 +107,22 @@ def _download(url: str, out: Path) -> Path:
 
 MAX_PICKS = 4  # сколько раз за один запрос спрашивать ИИ: каждый показ картинок стоит денег
 CANDIDATES = 5  # столько фото из одного источника ИИ сравнивает между собой
+POOL = 20  # из стольких верхних результатов берём кандидатов: у частого запроса («31 декабря») фото каждый раз разные
+_shown: dict[str, None] = {}  # недавние кандидаты всех роликов, старые первыми
+_shown_lock = threading.Lock()
+
+
+def _fresh(urls: list[str], n: int) -> list[str]:
+    """n ссылок вперемешку; те, что недавно уже брали, — только если новых не хватает."""
+    with _shown_lock:
+        new = [u for u in urls if u not in _shown]
+        picked = (random.sample(new, len(new)) + [u for u in _shown if u in urls])[:n]
+        for u in picked:
+            _shown.pop(u, None)
+            _shown[u] = None
+        for u in list(_shown)[:-3000]:
+            del _shown[u]
+    return picked
 
 
 def search_photos(query: str, n: int, dest: Path, start_index: int = 0, pick=None) -> list[Path]:
@@ -118,7 +136,7 @@ def search_photos(query: str, n: int, dest: Path, start_index: int = 0, pick=Non
         for source in sources:
             want = CANDIDATES if pick else n - len(result)
             try:
-                urls = [u for u in source(q, want + 2) if u not in seen]  # +2: часть ссылок не скачивается
+                urls = _fresh([u for u in source(q, POOL) if u not in seen], want + 2)  # +2: часть ссылок не скачивается
             except Exception as e:
                 log.warning("Поиск фото (%s) не сработал: %s", source.__name__, e)
                 continue
