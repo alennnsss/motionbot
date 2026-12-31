@@ -256,7 +256,7 @@ LOCAL_API_URL=http://localhost:8081
 
 Бот спрашивает ИИ по очереди: **Claude** (`ANTHROPIC_API_KEY`) → **бесплатный облачный** (`LLM_API_URL`) → **Ollama** на этом компьютере. Не ответил один (кончились деньги, лимит запросов, сбой сети) — отвечает следующий, и монтаж не теряет функции ИИ. Неверный ключ бот не прячет: при запуске он пишет админам.
 
-**Бесплатный облачный ИИ.** По умолчанию бот берёт **Google Gemini 3.8 Flash** — она выбрана лучшей из бесплатных для этого бота: бесплатный тариф, понимает картинки (кадры ролика, проверка фото), сильнее открытых моделей в русском и казахском. Достаточно одной строки в `.env` (или в переменных сервера):
+**Бесплатный облачный ИИ.** По умолчанию бот берёт **Google Gemini 3.1 Flash-Lite**: она видит картинки, в замере 31.12.2026 отвечала за 0,6–2,5 секунды, и бесплатных запросов у неё в разы больше, чем у Gemini 3.8 Flash (по сторонним данным около 500 в день против 20; свои цифры смотри в AI Studio). Если она занята, отвечают запасные `gemini-3.5-flash-lite` и `gemini-3.8-flash`; занятую модель бот минуту не трогает. Свой порядок задаётся через запятую в `LLM_MODEL`. Достаточно одной строки в `.env` (или в переменных сервера):
 
 ```
 LLM_API_KEY=ключ с aistudio.google.com → Get API key
@@ -275,7 +275,7 @@ LLM_VISION_MODEL=модель, которая видит картинки (none 
 |---|---|---|
 | NVIDIA NIM (build.nvidia.com) | `https://integrate.api.nvidia.com/v1` | Nemotron 3 / 3.5, Qwen, DeepSeek, Kimi и др. с пометкой Free Endpoint; около 40 запросов в минуту; «для прототипов» |
 | Google Gemini (aistudio.google.com) | `https://generativelanguage.googleapis.com/v1beta/openai` | Gemini Flash и Flash-Lite видят картинки — одна модель на `LLM_MODEL` и `LLM_VISION_MODEL`; запросы бесплатного тарифа Google может использовать для обучения |
-| Groq (console.groq.com) | `https://api.groq.com/openai/v1` | `openai/gpt-oss-120b`, `openai/gpt-oss-20b`: очень быстро, около 1000 запросов в день |
+| Groq (console.groq.com) | `https://api.groq.com/openai/v1` | `openai/gpt-oss-120b`, `openai/gpt-oss-20b`: очень быстро, но с середины декабря 2026, по сторонним данным, 100 запросов в день на модель |
 | OpenRouter | `https://openrouter.ai/api/v1` | модели с `:free`, 50 запросов в день (1000 после пополнения на $10) |
 | Qwen (Alibaba Cloud Model Studio) | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` | Qwen3.8 Flash, Qwen4: бесплатная квота для новых аккаунтов |
 

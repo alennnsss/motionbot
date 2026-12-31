@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import ai  # noqa: E402
 
 asked = []
+busy = set()  # эти модели отвечают «перегружена»
 
 
 class Fake(BaseHTTPRequestHandler):
@@ -29,6 +30,11 @@ class Fake(BaseHTTPRequestHandler):
             self.send_response(401)
             self.end_headers()
             self.wfile.write(b'{"error": "bad key"}')
+            return
+        if body["model"] in busy:
+            self.send_response(503)
+            self.end_headers()
+            self.wfile.write(b"high demand")
             return
         text = '<think>думаю {не json}</think>\n```json\n{"hook": "Дом в горах"}\n```'
         self.send_response(200)
@@ -62,6 +68,27 @@ try:
 except RuntimeError:
     pass
 assert len(asked) == n
+
+# несколько моделей: занятая уступает следующей и минуту отдыхает; для качества порядок обратный
+ai.LLM_MODEL = "fast, spare,strong"
+busy.add("fast")
+n = len(asked)
+assert ai.hook_title("про дом") == ai.hook_title("про дом") == "Дом в горах"
+assert [a["model"] for a in asked[n:]] == ["fast", "spare", "spare"]
+ai.ask_json("sys", "q", best=True)
+assert asked[-1]["model"] == "strong"
+busy.update(("spare", "strong"))
+for _ in range(2):  # заняты все: ошибка, а в следующий раз пробуем только одну
+    n = len(asked)
+    try:
+        ai.ask_json("sys", "q")
+        raise AssertionError("должно было упасть")
+    except RuntimeError as e:
+        assert "503" in str(e)
+assert [a["model"] for a in asked[n:]] == ["fast"]
+busy.clear()
+ai._resting.clear()
+ai.LLM_MODEL = "text-model"
 
 # модель со зрением получает картинку как data URL
 ai.LLM_VISION_MODEL = "vision-model"

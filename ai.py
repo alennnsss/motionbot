@@ -31,6 +31,7 @@ from config import (ANTHROPIC_API_KEY, CLAUDE_MODEL, LLM_API_KEY, LLM_API_URL, L
 log = logging.getLogger("motionbot.ai")
 _checked = {}  # модель → (когда проверяли, есть ли)
 _claude = None
+_resting = {}  # модель облачного ИИ → до какого времени её не спрашиваем: занята, исчерпала лимит или молчит
 _key_bad_until = 0.0  # Claude ответил «неверный ключ»: столько времени считаем, что ИИ нет, и говорим об этом честно
 # "ai" — подберёт ИИ по смыслу ролика, "random" — случайный, иначе имя файла
 MUSIC_CHOICES = ["ai", "random", *sorted(p.name for p in MUSIC_DIR.glob("*.mp3"))]
@@ -76,9 +77,10 @@ def _ollama_has(model: str) -> bool:
 
 
 def ask_json(system: str, user: str, timeout: int = 120, examples: list | None = None,
-             model: str = OLLAMA_MODEL, images: list | None = None) -> dict:
+             model: str = OLLAMA_MODEL, images: list | None = None, best: bool = False) -> dict:
     """examples: [(вопрос, ответ)] — образцы, как отвечать (few-shot), идут перед настоящим вопросом.
     images: картинки (base64) к вопросу — для модели, которая видит.
+    best: важно качество, а не скорость — облачные модели спрашиваем с конца списка.
     Спрашивает по очереди Claude, облачный ИИ, Ollama: упал или отказал один — отвечает следующий."""
     must_see = bool(images) and model != OLLAMA_MODEL  # без картинок вопрос теряет смысл (проверка фото, слайд)
     tries = []
@@ -86,8 +88,9 @@ def ask_json(system: str, user: str, timeout: int = 120, examples: list | None =
         tries.append(("Claude", lambda: _ask_claude(system, user, timeout, examples, images)))
     llm = _llm_model(vision=True) if images else ""
     if llm or (not must_see and _llm_model()):  # нет модели со зрением — кадры лишь подсказка, спросим текстом
-        tries.append((llm or LLM_MODEL, lambda: _ask_openai(llm or LLM_MODEL, system, user, timeout, examples,
-                                                             images if llm else None)))
+        for name in _awake(llm or LLM_MODEL, best):
+            tries.append((name, lambda name=name: _ask_openai(name, system, user, min(timeout, 90 if best else 30), examples,
+                                                              images if llm else None)))
     if _ollama_has(model):
         tries.append((model, lambda: _ask_ollama(system, user, timeout, examples, model, images)))
     if not tries:
@@ -99,6 +102,14 @@ def ask_json(system: str, user: str, timeout: int = 120, examples: list | None =
             if i == len(tries) - 1:
                 raise
             log.warning("%s не ответил (%s), спрашиваю %s", name, str(e)[:200], tries[i + 1][0])
+
+
+def _awake(models: str, best: bool) -> list[str]:
+    """Модели из списка через запятую, кроме отдыхающих. Отдыхают все — одна, которая освободится раньше."""
+    names = [m.strip() for m in models.split(",") if m.strip()]
+    if best:
+        names.reverse()
+    return [m for m in names if _resting.get(m, 0) < time.time()] or [min(names, key=_resting.get)]
 
 
 def _json_from(text: str) -> dict:
@@ -126,7 +137,12 @@ def _ask_openai(model: str, system: str, user: str, timeout: int, examples: list
         detail = e.read()[:300].decode(errors="replace")
         if e.code in (401, 403):  # громко: иначе неверный ключ прячется за запасным ИИ и никто не замечает
             log.error("Облачный ИИ %s не принял LLM_API_KEY (%s): %s", LLM_API_URL, e.code, detail)
+        if e.code == 429 or e.code >= 500:
+            _resting[model] = time.time() + 60
         raise RuntimeError(f"{model}: HTTP {e.code} {detail}") from e
+    except OSError:  # не ответила вовремя
+        _resting[model] = time.time() + 60
+        raise
     text = data["choices"][0]["message"].get("content") or ""
     log.info("%s ответил: %s", model, text[:500])
     return _json_from(text)
@@ -889,4 +905,4 @@ def video_script(brief: str, voices: dict, script: dict | None = None, change: s
     if script:
         user += (f"\nГотовый сценарий: {json.dumps(script, ensure_ascii=False)}\nКлиент просит поменять: {change[:1500]}\n"
                  "Верни весь сценарий, остальное не трогай.")
-    return ask_json(SCRIPT_SYSTEM, user, timeout=180)
+    return ask_json(SCRIPT_SYSTEM, user, timeout=180, best=True)

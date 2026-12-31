@@ -1351,7 +1351,7 @@ def process(src: Path, workdir: Path, opt: EditOptions, on_step=lambda text: Non
     if last:
         vf += f";[{last}]null"
     if use_ass:
-        fonts_dir = os.path.relpath(FONTS_DIR, workdir).replace("\\", "/")  # относительный путь: без проблем с C: на Windows
+        fonts_dir = os.path.relpath(FONTS_DIR, os.path.realpath(workdir)).replace("\\", "/")  # относительный путь: без проблем с C: на Windows
         vf += f",subtitles=subs.ass:fontsdir={fonts_dir}"
     if cover:
         graph, last = with_intro("under")

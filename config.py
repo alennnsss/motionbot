@@ -58,10 +58,12 @@ CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-opus-5-5").strip()
 
 # Бесплатный облачный ИИ с OpenAI-совместимым API: NVIDIA NIM, Google Gemini, Groq, OpenRouter, Qwen (DashScope).
 # Работает и на сервере, где нет Ollama. Порядок: Claude → этот ИИ → Ollama; кто не ответил, за того отвечает следующий.
-# По умолчанию Google Gemini 3.8 Flash (бесплатный тариф, видит картинки): достаточно вписать LLM_API_KEY из aistudio.google.com
+# По умолчанию Google Gemini (бесплатный тариф, видит картинки): достаточно вписать LLM_API_KEY из aistudio.google.com
+# Моделей можно несколько через запятую: первая занята или исчерпала лимит — отвечает следующая. Flash-Lite первая: отвечает
+# за секунду, и бесплатных запросов у неё в разы больше, чем у 3.8 Flash. Сценарий «Видео с нуля» идёт с конца списка — там сильнейшая
 LLM_API_URL = (os.getenv("LLM_API_URL") or "https://generativelanguage.googleapis.com/v1beta/openai").strip().rstrip("/")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
-LLM_MODEL = (os.getenv("LLM_MODEL") or "gemini-3.8-flash").strip()
+LLM_MODEL = (os.getenv("LLM_MODEL") or "gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-3.8-flash").strip()
 # модель, которая видит картинки; "none" = кадры и фото не шлём
 LLM_VISION_MODEL = (os.getenv("LLM_VISION_MODEL") or LLM_MODEL).strip()
 LLM_VISION_MODEL = "" if LLM_VISION_MODEL == "none" else LLM_VISION_MODEL
