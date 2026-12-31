@@ -296,9 +296,11 @@ def questions_for(option: str) -> list:
 BTN_GO, BTN_BALANCE, BTN_VIDEOS = "▶️ Начать монтаж", "👛 Баланс", "🎞 Мои ролики"
 BTN_REF, BTN_SUPPORT = "🎁 Реф. программа", "🎧 Поддержка"
 BTN_SCRATCH = f"✨ Видео с нуля · {plans.PRODUCTS['scratch']['stars']} ⭐"
-MENU_BUTTONS = {BTN_GO, BTN_SCRATCH, BTN_BALANCE, BTN_VIDEOS, BTN_REF, BTN_SUPPORT}
+BTN_APP = "📱 Приложение"
+MENU_BUTTONS = {BTN_GO, BTN_APP, BTN_SCRATCH, BTN_BALANCE, BTN_VIDEOS, BTN_REF, BTN_SUPPORT}
 MENU = ReplyKeyboardMarkup(  # постоянное меню под полем ввода
     keyboard=[[KeyboardButton(text=BTN_GO, style="primary")],
+              *([[KeyboardButton(text=BTN_APP)]] if WEBAPP_URL else []),  # обычная кнопка: web_app отсюда не передаёт, кто вошёл
               [KeyboardButton(text=BTN_SCRATCH)],
               [KeyboardButton(text=BTN_BALANCE, style="success"), KeyboardButton(text=BTN_VIDEOS, style="primary")],
               [KeyboardButton(text=BTN_REF), KeyboardButton(text=BTN_SUPPORT)]],
@@ -587,6 +589,18 @@ async def cmd_start(message: Message, command: CommandObject):
         "Словарь имён для субтитров: /words\nЧто нового: /news\nВсё остальное — в меню внизу 👇",
         reply_markup=MENU,
     )
+    if WEBAPP_URL:
+        await cmd_app(message)
+
+
+@dp.message(Command("app"))
+@dp.message(F.text == BTN_APP)
+async def cmd_app(message: Message):
+    if not WEBAPP_URL:
+        await message.answer("Приложение пока выключено. Всё то же самое можно сделать здесь, в чате.", reply_markup=MENU)
+        return
+    await message.answer("📱 Приложение: загрузка видео, шаблоны, редактор субтитров и архив роликов.",
+                         reply_markup=InlineKeyboardMarkup(inline_keyboard=app_button("Открыть приложение", "make")))
 
 
 @dp.message(F.text == BTN_GO)
@@ -2117,7 +2131,7 @@ async def main():
     WORK_DIR.mkdir(exist_ok=True)
     await notify_interrupted()
     await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in (
-        ("start", "Что умеет бот"), ("create", "Видео с нуля"), ("me", "Баланс"), ("plans", "Тарифы"), ("videos", "Мои ролики"), ("news", "Что нового"),
+        ("start", "Что умеет бот"), *([("app", "Открыть приложение")] if WEBAPP_URL else []), ("create", "Видео с нуля"), ("me", "Баланс"), ("plans", "Тарифы"), ("videos", "Мои ролики"), ("news", "Что нового"),
         ("ref", "Реферальная программа"), ("words", "Словарь имён для субтитров"), ("support", "Поддержка"))])
     admin_commands = [BotCommand(command=c, description=d) for c, d in (
         ("stats", "Статистика"), ("last", "Последние ролики пользователей"),

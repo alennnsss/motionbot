@@ -22,7 +22,7 @@ import db  # noqa: E402
 import editor  # noqa: E402
 import subs  # noqa: E402
 import webapp  # noqa: E402
-from aiogram.types import Chat, Message, PhotoSize, Video  # noqa: E402
+from aiogram.types import Chat, Message, PhotoSize, Update, User, Video  # noqa: E402
 from yarl import URL  # noqa: E402
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 
@@ -198,6 +198,14 @@ async def main():
     bot.use_template(1, options, "expert")
     editor.auto_setup(s.workdir / "input.mp4", s.workdir, options, 6, False, lambda t: None, [])
     assert options.sub_anim == "clean" and options.sub_font == "Inter Tight" and options.hook_style == "cover" and options.auto == "done"
+
+    # приложение открывается из чата: /start, /app и кнопка меню
+    for n, text in enumerate(("/start", "/app", bot.BTN_APP)):
+        sent.clear()
+        user = User(id=1, is_bot=False, first_name="A")
+        await bot.dp.feed_update(bot.bot, Update(update_id=n, message=Message(message_id=n + 1, date=0, chat=Chat(id=1, type="private"), from_user=user, text=text)))
+        assert sent[-1][1].reply_markup.inline_keyboard[0][0].web_app.url == "https://app.test/app/?tab=make", (text, sent)
+    assert any(k.text == bot.BTN_APP for row in bot.MENU.keyboard for k in row)
 
     # счёт и повторная доставка одной оплаты
     assert (await call(1, "POST", "/api/invoice/one", json={}))["link"]
