@@ -5,7 +5,7 @@ const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
 let S, C;                 // состояние человека и неизменный каталог
 let tab = "make";         // make / videos / news / me / subs / watch
 let draft = null;         // {template, changes, auto} для экрана монтажа
-let up = null;            // идущая загрузка {done, size, cancel}
+let up = null;            // идущая загрузка {file, done, sent, size, at, cancel, xhr}
 let ed = null;            // редактор субтитров {lines, options, open, pane, dirty, edited, duration}
 let videos = null, watching = null, timer = 0;
 
@@ -26,10 +26,23 @@ function toast(text) {
   toast.t = setTimeout(() => el.classList.remove("on"), 4000);
 }
 
+// часть видео: fetch не сообщает, сколько ушло, и на медленной связи полоса минуту стоит на нуле
+const sendPart = (path, me) => new Promise((ok, fail) => {
+  const x = me.xhr = new XMLHttpRequest();
+  x.open("POST", "/api/" + path);
+  x.setRequestHeader("Authorization", "tma " + (tg?.initData || ""));
+  x.timeout = 120000;   // связь зависла: часть уйдёт ещё раз
+  x.upload.onprogress = e => showUpload(me, me.done + e.loaded);
+  x.onload = () => ok(new Response(x.responseText, { status: x.status }));
+  x.onerror = x.ontimeout = x.onabort = fail;
+  x.send(me.file.slice(me.done, me.done + C.chunk));
+});
+
 async function api(path, body, method = body ? "POST" : "GET") {
   let res;
   try {
-    res = await fetch("/api/" + path, { method, headers: { Authorization: "tma " + (tg?.initData || "") }, body: body instanceof Blob || !body ? body : JSON.stringify(body) });
+    res = body?.file ? await sendPart(path, body) :
+      await fetch("/api/" + path, { method, headers: { Authorization: "tma " + (tg?.initData || "") }, body: body && JSON.stringify(body) });
   } catch {
     throw Object.assign(new Error("Нет связи с сервером. Проверь интернет и попробуй ещё раз."), { offline: true });
   }
@@ -71,9 +84,9 @@ function templateStrip(active) {
 
 function makeScreen() {
   const s = S.session, u = S.user;
-  if (up) return `<h1>Загружаю видео</h1><div class="panel"><b id="up-text">${mb(up.done)} из ${mb(up.size)} МБ</b>
-    <progress id="up-bar" max="${up.size}" value="${up.done}"></progress>
-    <p class="soft">Не закрывай приложение. Если связь пропадёт, загрузка продолжится с того же места.</p>
+  if (up) return `<h1>Загружаю видео</h1><div class="panel"><b id="up-text">${upText(up)}</b>
+    <progress id="up-bar" max="${up.size}" value="${up.sent}"></progress>
+    <p class="soft">Не закрывай приложение и не сворачивай Telegram. По Wi-Fi обычно быстрее. Если связь пропадёт, загрузка продолжится с того же места.</p>
     <button class="btn small" data-act="cancel-upload">Отменить загрузку</button></div>`;
   if (s?.busy) return `<h1>Монтирую ролик</h1><div class="panel"><b>${esc(s.step || "Начинаю")}</b><progress></progress>
     <p class="soft">Обычно это несколько минут. Приложение можно закрыть: готовый ролик придёт в чат с ботом.</p></div>`;
@@ -125,16 +138,29 @@ function balance() {
     .filter(Boolean).join(", ") || `следующее бесплатное видео ${u.next_free}`;
 }
 
+function upText(me) {
+  const sec = (Date.now() - me.at) / 1000, left = sec * (me.size - me.sent) / me.sent;
+  return `${mb(me.sent)} из ${mb(me.size)} МБ` + (sec < 5 || !me.sent ? "" : left < 60 ? ", осталось меньше минуты" : `, осталось около ${Math.round(left / 60)} мин`);
+}
+
+function showUpload(me, sent) {
+  me.sent = Math.min(sent, me.size);
+  const text = document.getElementById("up-text");
+  if (up !== me || !text) return;
+  text.textContent = upText(me);
+  document.getElementById("up-bar").value = me.sent;
+}
+
 async function sendFile(file) {
   if (file.size > S.user.max_mb * 1048576) return toast(`Видео ${mb(file.size)} МБ, а можно до ${S.user.max_mb} МБ. Сожми его или выбери другое.`);
   if (S.session && !S.session.has_result && !await confirmed("Заменить загруженное видео новым?")) return;
-  const me = up = { done: 0, size: file.size, cancel: false };
+  const me = up = { file, done: 0, sent: 0, size: file.size, at: Date.now(), cancel: false };
   tg?.enableClosingConfirmation?.();
   render();
   try {
     for (let tries = 0; ;) {
       try {
-        const r = await api(`upload?offset=${me.done}&size=${me.size}`, file.slice(me.done, me.done + C.chunk));
+        const r = await api(`upload?offset=${me.done}&size=${me.size}`, me);
         if (me.cancel) return;
         tries = 0;
         if (r.session !== undefined) { S = r; const template = draft.template; resetDraft(); draft.template = template; break; }
@@ -144,9 +170,9 @@ async function sendFile(file) {
         if (e.status === 409 && e.data.offset > me.done) me.done = e.data.offset;   // часть дошла, а ответ потерялся
         else if ((e.offline || e.status === 409 && "offset" in e.data || e.status >= 502 && e.status !== 507) && ++tries < 8) await wait(1000 * tries);
         else throw e;
+        if (me.cancel) return;   // отменили, пока ждали связь
       }
-      const text = document.getElementById("up-text"), bar = document.getElementById("up-bar");
-      if (text) { text.textContent = `${mb(me.done)} из ${mb(me.size)} МБ`; bar.value = me.done; }
+      showUpload(me, me.done);
     }
   } catch (e) {
     toast(e.message);
@@ -356,7 +382,7 @@ const actions = {
     tg?.HapticFeedback?.notificationOccurred?.("success");
     render();
   },
-  "cancel-upload": () => { up.cancel = true; up = null; render(); },
+  "cancel-upload": () => { const me = up; me.cancel = true; up = null; me.xhr?.abort(); render(); },
   "save-template": async () => {
     S = await api("templates", { title: document.getElementById("tpl-name").value });
     toast("Шаблон сохранён, он первый в списке");
