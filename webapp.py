@@ -121,7 +121,8 @@ def user_state(uid: int) -> dict:
     free = max(plans.FREE_VIDEOS - u["free_used"], 0)
     return {
         "admin": uid in ADMIN_IDS, "pro_until": u["pro_until"][:10] if db.is_pro(u) else "", "used_today": u["used_today"],
-        "free_left": free, "next_free": "" if free else db.next_free(u), "credits": u["credits"], "scratch": u["scratch"],
+        "free_left": free, "next_free": "" if free or not plans.FREE_VIDEOS else db.next_free(u), "credits": u["credits"], "scratch": u["scratch"],
+        "can_upload": free > 0 or db.is_paid(uid),
         "max_mb": plans.LINK_MAX_MB if db.is_paid(uid) else plans.APP_FREE_MB,
     }
 
@@ -146,7 +147,7 @@ async def get_catalog(request: web.Request):
         "colors": [{"title": t, "key": k, "hex": h} for t, k, h in styles.COLORS],
         "tracks": [{"key": p.name, "title": p.stem.split(" ", 1)[-1]} for p in editor.music_tracks()],
         "plans": [{"key": k, "title": p["title"], "about": p["description"], "stars": p["stars"]} for k, p in plans.PRODUCTS.items()],
-        "free": f"{plans.FREE_VIDEOS} видео до {plans.FREE_MAX_SEC} секунд раз в {plans.FREE_DAYS} дней",
+        "free": f"{plans.FREE_VIDEOS} видео до {plans.FREE_MAX_SEC} секунд раз в {plans.FREE_DAYS} дней" if plans.FREE_VIDEOS else "",
         "news": [{"date": d, "title": t, "items": i} for d, t, i in news.NEWS],
         "features": [{"title": t, "about": a} for t, a in news.FEATURES],
     })

@@ -131,6 +131,8 @@ def check_quota(user_id: int, duration: float) -> tuple[bool, str, str]:
 
     if is_pro(user):
         reason = f"Лимит Pro на сегодня исчерпан ({plans.PRO_DAILY} видео)."
+    elif not plans.FREE_VIDEOS:
+        reason = f"Монтаж платный: одно видео — {plans.PRODUCTS['one']['stars']} ⭐, {plans.PRODUCTS['week']['title']} — {plans.PRODUCTS['week']['stars']} ⭐."
     elif user["free_used"] < plans.FREE_VIDEOS:
         reason = f"Бесплатное видео — до {plans.FREE_MAX_SEC} секунд."
     else:

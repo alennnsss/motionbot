@@ -90,7 +90,8 @@ function makeScreen() {
     <button class="btn small" data-act="cancel-upload">Отменить загрузку</button></div>`;
   if (s?.busy) return `<h1>Монтирую ролик</h1><div class="panel"><b>${esc(s.step || "Начинаю")}</b><progress></progress>
     <p class="soft">Обычно это несколько минут. Приложение можно закрыть: готовый ролик придёт в чат с ботом.</p></div>`;
-  const drop = `<label class="drop">${icon("up")}${s ? "Загрузить другое видео" : "Выбрать видео"}
+  const drop = !u.can_upload ? `<div class="panel"><p>Чтобы смонтировать ролик, сначала купи видео или Pro. Одно видео — ${C.plans[0].stars} ⭐, правки к нему бесплатные.</p>
+    <button class="btn main" data-tab="me">Посмотреть тарифы</button></div>` : `<label class="drop">${icon("up")}${s ? "Загрузить другое видео" : "Выбрать видео"}
     <span class="soft">MP4, MOV или WebM, до ${u.max_mb} МБ${u.max_mb < 1000 ? ". С купленным видео или Pro — до 1000 МБ" : ""}</span>
     <input type="file" accept="video/*"></label>`;
   if (!s) return `<h1>Смонтируем ролик?</h1>${drop}<p class="soft" style="margin-top:12px">Доступно: ${esc(balance())}</p>
@@ -135,7 +136,7 @@ function balance() {
   const u = S.user;
   if (u.admin) return "без ограничений";
   return [u.pro_until && `Pro до ${day(u.pro_until)}`, u.free_left && `бесплатных видео: ${u.free_left}`, u.credits && `купленных видео: ${u.credits}`]
-    .filter(Boolean).join(", ") || `следующее бесплатное видео ${u.next_free}`;
+    .filter(Boolean).join(", ") || (u.next_free ? `следующее бесплатное видео ${u.next_free}` : "нет видео на балансе");
 }
 
 function upText(me) {
@@ -291,10 +292,10 @@ const newsScreen = () => `<h1>Что нового</h1>${C.news.map(n => `<articl
   <h2>Что умеет бот</h2><div class="list">${C.features.map(f => `<div class="item"><span>${esc(f.title)}<small>${esc(f.about)}</small></span></div>`).join("")}</div>`;
 
 const meScreen = () => `<h1>Профиль</h1><div class="list">
-    <div class="item"><span>Тариф</span><b>${S.user.admin ? "Админ" : S.user.pro_until ? `Pro до ${day(S.user.pro_until)}` : "Бесплатный"}</b></div>
-    <div class="item"><span>Бесплатные видео${S.user.next_free ? `<small>Следующее ${esc(S.user.next_free)}</small>` : ""}</span><b>${S.user.free_left}</b></div>
+    <div class="item"><span>Тариф</span><b>${S.user.admin ? "Админ" : S.user.pro_until ? `Pro до ${day(S.user.pro_until)}` : "Без подписки"}</b></div>
+    ${C.free && `<div class="item"><span>Бесплатные видео${S.user.next_free ? `<small>Следующее ${esc(S.user.next_free)}</small>` : ""}</span><b>${S.user.free_left}</b></div>`}
     <div class="item"><span>Купленные видео</span><b>${S.user.credits}</b></div><div class="item"><span>Видео с нуля</span><b>${S.user.scratch}</b></div></div>
-  <h2>Тарифы</h2><p class="soft">Бесплатно: ${esc(C.free)}. Цена за ролик известна заранее, правки ничего не стоят. Если монтаж не удался, попытка вернётся.</p>
+  <h2>Тарифы</h2><p class="soft">${C.free && `Бесплатно: ${esc(C.free)}. `}Цена за ролик известна заранее, правки ничего не стоят. Если монтаж не удался, попытка вернётся.</p>
   <div class="list">${C.plans.map(p => `<div class="item"><span>${esc(p.title)}<small>${esc(p.about)}</small></span><button class="btn small" data-act="buy" data-key="${p.key}">${p.stars} ⭐</button></div>`).join("")}</div>
   ${S.my_templates.length ? `<h2>Мои шаблоны</h2><div class="list">${S.my_templates.map(t => `<div class="item"><span>${esc(t.title)}</span>
     <button class="icon" data-act="del-template" data-id="${t.id}" aria-label="Удалить шаблон ${esc(t.title)}">${icon("trash")}</button></div>`).join("")}</div>` : ""}`;

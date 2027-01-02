@@ -586,6 +586,7 @@ async def cmd_start(message: Message, command: CommandObject):
         "Умею: субтитры, вырезать паузы и «э-э», музыку и вжухи, перебивки и фото, карточки с датами и названиями, "
         "начальный и финальный слайд в стиле твоего примера, описание с хэштегами.\n\n"
         f"Нет видео? Нажми «{BTN_SCRATCH}» и опиши идею: напишу сценарий, озвучу и нарисую анимацию.\n\n"
+        + ("" if plans.FREE_VIDEOS else f"Одно видео — {plans.PRODUCTS['one']['stars']} ⭐, правки бесплатные. Все тарифы: /plans\n\n") +
         "Словарь имён для субтитров: /words\nЧто нового: /news\nВсё остальное — в меню внизу 👇",
         reply_markup=MENU,
     )
@@ -681,6 +682,8 @@ async def cmd_me(message: Message):
     elif db.is_pro(user):
         text = (f"Тариф: Pro до {user['pro_until'].replace('T', ' ')[:16]}\n"
                 f"Сегодня использовано: {user['used_today']} из {plans.PRO_DAILY}")
+    elif not plans.FREE_VIDEOS:
+        text = "Тариф: без подписки"
     else:
         left = max(plans.FREE_VIDEOS - user["free_used"], 0)
         text = f"Тариф: Бесплатный\nБесплатных видео осталось: {left}"
@@ -693,7 +696,8 @@ async def cmd_me(message: Message):
 @dp.message(Command("plans"))
 async def cmd_plans(message: Message):
     await message.answer(
-        f"Бесплатно: {plans.FREE_VIDEOS} видео до {plans.FREE_MAX_SEC} сек. раз в {plans.FREE_DAYS} дней.\n"
+        (f"Бесплатно: {plans.FREE_VIDEOS} видео до {plans.FREE_MAX_SEC} сек. раз в {plans.FREE_DAYS} дней.\n" if plans.FREE_VIDEOS else
+         "Одно видео: до 5 минут, правки к нему бесплатные.\n") +
         f"Pro: до {plans.PRO_DAILY} видео в день, до {plans.PRO_MAX_SEC // 60} минут.\n"
         "Видео с нуля: ролик по описанию, без съёмки. Покупается отдельно, в Pro не входит.\n\n"
         "Оплата через Telegram Stars:",
@@ -732,7 +736,7 @@ def user_card(u) -> tuple[str, InlineKeyboardMarkup]:
     elif db.is_pro(u):
         plan = f"Pro до {u['pro_until'][:16].replace('T', ' ')}"
     else:
-        plan = "Бесплатный"
+        plan = "без подписки"
     one = lambda sql: db.query(sql, (uid,))[0][0] or 0  # noqa: E731
     last = db.query("SELECT created, status, error FROM videos WHERE user_id = ? ORDER BY id DESC LIMIT 3", (uid,))
     lines = [
@@ -1115,7 +1119,7 @@ async def accept_video(message: Message, file_id: str, duration: float, workdir:
     if not ok:
         if workdir:
             shutil.rmtree(workdir, ignore_errors=True)
-        await message.answer(reason)
+        await message.answer(reason, reply_markup=plans_keyboard())
         return
 
     old = sessions.get(message.from_user.id)
@@ -1619,8 +1623,8 @@ def is_video_link(url: str) -> bool:
 async def on_video_link(message: Message, url: str):
     """Тяжёлое видео ссылкой: Telegram не даёт ботам скачивать файлы больше 20 МБ, а с Диска можно."""
     if not db.is_paid(message.from_user.id):
-        await message.answer(f"Видео по ссылке — для тех, кто купил видео или Pro: /plans\n"
-                             f"Бесплатно можно прислать видео до {MAX_DOWNLOAD_MB} МБ прямо в чат.")
+        await message.answer("Видео по ссылке — для тех, кто купил видео или Pro: /plans" + (
+            f"\nБесплатно можно прислать видео до {MAX_DOWNLOAD_MB} МБ прямо в чат." if plans.FREE_VIDEOS else ""), reply_markup=plans_keyboard())
         return
     old = sessions.get(message.from_user.id)
     if old and old.busy:

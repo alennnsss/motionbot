@@ -63,6 +63,16 @@ async def press(uid, data):
 async def main():
     bot.bot.session = FakeSession()
 
+    # без бесплатных видео: цена в приветствии, вместо приёма видео — тарифы с кнопками
+    bot.plans.FREE_VIDEOS = 0
+    assert "Одно видео — 90 ⭐" in (await say(70, "/start"))[0][1].text
+    for text in (bot.BTN_GO, bot.BTN_BALANCE, "/plans"):
+        [(_, m)] = await say(70, text)
+        assert "бесплатн" not in m.text.lower().replace("правки к нему бесплатные", "") and m.reply_markup.inline_keyboard, m.text
+    [(_, m)] = await say(70, video=Video(file_id="A", file_unique_id="a", width=1, height=1, duration=2))
+    assert "Монтаж платный" in m.text and m.reply_markup.inline_keyboard and 70 not in bot.sessions, m.text
+    bot.plans.FREE_VIDEOS = 1  # остальное проверяем с бесплатным видео
+
     # меню приходит со /start, раскладка и цвета как на образце
     [(_, m)] = await say(1, "/start")
     assert [[k.style for k in row] for row in m.reply_markup.keyboard] == [["primary"], [None], ["success", "primary"], [None, None]]

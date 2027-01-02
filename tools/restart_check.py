@@ -47,6 +47,13 @@ def used_days_ago(days):
 
 
 db.get_user(5)
+plans.FREE_VIDEOS = 0
+ok, reason, charge = db.check_quota(5, 30)
+assert not ok and not charge and "Монтаж платный: одно видео — 90 ⭐" in reason, reason
+db.conn.execute("UPDATE users SET credits = 1 WHERE user_id = 5")
+assert db.check_quota(5, 30) == (True, "", "credit")  # купленное видео работает
+db.conn.execute("UPDATE users SET credits = 0 WHERE user_id = 5")
+plans.FREE_VIDEOS = 1
 assert db.check_quota(5, 30)[2] == "free"
 db.consume(5, "free")
 ok, reason, _ = db.check_quota(5, 30)

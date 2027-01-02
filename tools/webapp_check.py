@@ -96,6 +96,16 @@ async def main():
     catalog = await call(1, "GET", "/api/catalog")
     assert len(catalog["templates"]) == len(bot.templates.TEMPLATES) and all((bot.PREVIEWS_DIR / "templates" / f"{t['key']}.mp4").exists() for t in catalog["templates"])
 
+    # без бесплатных видео: страница знает, что грузить нельзя, и сервер не примет; купившему можно
+    webapp.plans.FREE_VIDEOS = 0
+    u = (await call(70, "GET", "/api/state"))["user"]
+    assert not u["can_upload"] and not u["free_left"] and not u["next_free"], u
+    assert (await call(70, "GET", "/api/catalog"))["free"] == ""
+    await call(70, "POST", "/api/upload?offset=0&size=10", 402, data=b"x")
+    db.conn.execute("UPDATE users SET credits = 1 WHERE user_id = 70")
+    assert (await call(70, "GET", "/api/state"))["user"]["can_upload"]
+    webapp.plans.FREE_VIDEOS = 1  # остальное проверяем с бесплатным видео
+
     # загрузка: слишком тяжёлое, не видео, не с того места; обрыв посередине продолжается
     await call(1, "POST", f"/api/upload?offset=0&size={300 << 20}", 413, data=b"x")
     await send(1, b"#EXTM3U\n#EXTINF:1,\nfile:///etc/passwd\n", 415)
